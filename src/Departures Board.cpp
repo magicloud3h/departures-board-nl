@@ -70,6 +70,8 @@
 #include <gfx/xbmgfx.h>
 #include <cstring>
 #include <cctype>
+#include <vector>
+#include <algorithm>
 
 #include <SPI.h>
 #include <U8g2lib.h>
@@ -123,6 +125,8 @@ static Ticker restartTimer; // used to schedule reboots
 static const char nrAttributionn[] = "Powered by National Rail Enquiries";
 static const char rdgAttribution[] = "Powered by Rail Delivery Group";
 static const char btAttribution[] = "Powered by bustimes.org";
+static const char nsAttribution[] = "Powered by NS API";
+static const char ovapiAttribution[] = "Powered by OVAPI";
 
 // National Rail problem reason hints. The order must not be changed.
 static const char* problemReasons[] = {
@@ -178,6 +182,8 @@ static const size_t NUM_REASONS = sizeof(problemReasons) / sizeof(problemReasons
 #define FASTDATAUPDATEINTERVAL 35000  // How often we fetch data from National Rail (ms - 35 secs) - "fast" option
 #define UGDATAUPDATEINTERVAL 30000    // How often we fetch data from TfL (ms - 30 secs)
 #define BUSDATAUPDATEINTERVAL 45000   // How often we fetch data from bustimes.org (ms - 45 secs)
+#define NLTRAINDATAUPDATEINTERVAL 60000 // How often we fetch data from NS API (ms - 1 min)
+#define NLBUSDATAUPDATEINTERVAL 45000   // How often we fetch data from OVAPI (ms - 45 secs)
 #define RSSUPDATEINTERVAL 600000      // How often to refresh the RSS feed (ms - 10 mins)
 #define WEATHERUPDATEINTERVAL 1200000 // How often to update the weather forecast (ms - 20 mins)
 
@@ -325,10 +331,29 @@ static float locationLon=0;
 static bool railIsSet = false;
 static bool tubeIsSet = false;
 static bool busIsSet = false;
+static bool nlTrainIsSet = false;
+static bool nlBusIsSet = false;
 static bool schedulerActive = false;
 static bool carouselActive = false;
 static int activeSlotEventTime;
 static int nextSlotEventTime;
+
+struct NLConfig {
+  String nlTrainCode = "";
+  String nlTrainName = "";
+  String nsApiKey = "";
+  String nlBusCode = "";
+  float nlTrainLat = 0;
+  float nlTrainLon = 0;
+};
+static NLConfig nlConfig;
+static String nlTrainNameResolvedCode = "";
+static String nlCachedFormationKey = "";
+static std::vector<int> nlCachedFormationUnits;
+static unsigned long nlCachedFormationTime = 0;
+static char nlLastJourneyStatus[24] = "";
+static char nlBusStopName[MAXLOCATIONSIZE] = "";
+static bool nlBusBoardChanged = false;
 
 static char nrToken[37] = "";              // National Rail Darwin Lite Tokens are in the format nnnnnnnn-nnnn-nnnn-nnnn-nnnnnnnnnnnn, where each 'n' represents a hexadecimal character (0-9 or a-f).
 static String rdmDeparturesApiKey = "";    // RDM Consumer key for DeparturesBoard API
@@ -346,7 +371,9 @@ enum boardModes {
   MODE_NEXTSCHEDULE = -3,
   MODE_RAIL = 0,
   MODE_TUBE = 1,
-  MODE_BUS = 2
+  MODE_BUS = 2,
+  MODE_NL_TRAIN = 3,
+  MODE_NL_BUS = 4
 };
 boardModes boardMode = MODE_RAIL;
 
@@ -382,6 +409,7 @@ static int msgMargin;
 
 // Line 3 (additional services)
 static int line3Service = 0;
+static bool line2ShowsNextTrain = false;
 static int scrollServiceYpos = 0;
 static bool isScrollingService = false;
 static int prevService = 0;
@@ -673,7 +701,7 @@ void updateSystemIcons() {
 void drawStationHeader(const char *stopName, const char *callingStopName, const char *platFilter, const int timeOffset) {
 
   // Clear the top line
-  if (boardMode == MODE_TUBE || boardMode == MODE_BUS) {
+  if (boardMode == MODE_TUBE || boardMode == MODE_BUS || boardMode == MODE_NL_BUS) {
     blankArea(0,ULINE0,256,ULINE1-1);
   } else {
     blankArea(0,LINE0,256,LINE1-1);
@@ -930,6 +958,15 @@ void showNoDataScreen() {
     case MODE_BUS:
       strcpy(msg,"No data available for the selected bus stop.");
       break;
+    case MODE_NL_TRAIN:
+      snprintf(msg,sizeof(msg),"Geen NS data voor station \"%s\".",locationCode);
+      break;
+    case MODE_NL_BUS:
+      snprintf(msg,sizeof(msg),"Geen OVAPI data voor halte \"%s\".",locationCode);
+      break;
+    default:
+      strcpy(msg,"No data available.");
+      break;
   }
   centreText(msg,-1);
   u8g2.setFont(NatRailSmall9);
@@ -998,12 +1035,25 @@ void showTokenErrorScreen() {
     case MODE_BUS:
       centreText("Access to the bustimes database denied.",-1);
       break;
+    case MODE_NL_TRAIN:
+      centreText("Toegang tot de NS API geweigerd.",-1);
+      break;
+    case MODE_NL_BUS:
+      centreText("Toegang tot OVAPI geweigerd.",-1);
+      break;
+    default:
+      break;
   }
   u8g2.setFont(NatRailSmall9);
-  centreText("You must enter a valid api key, please",14);
-  centreText("check you have entered it correctly below:",26);
-  sprintf(msg,"%s/keys.htm",myUrl);
-  centreText(msg,40);
+  if (boardMode == MODE_NL_TRAIN) {
+    centreText("Controleer uw NS API key in de instellingen:",14);
+    centreText(myUrl,40);
+  } else {
+    centreText("You must enter a valid api key, please",14);
+    centreText("check you have entered it correctly below:",26);
+    sprintf(msg,"%s/keys.htm",myUrl);
+    centreText(msg,40);
+  }
   u8g2.sendBuffer();
 }
 
@@ -1021,6 +1071,15 @@ void showCRSErrorScreen() {
       break;
     case MODE_BUS:
       sprintf(msg,"The atco code \"%s\" is not valid.",locationCode);
+      break;
+    case MODE_NL_TRAIN:
+      snprintf(msg,sizeof(msg),"NS stationcode \"%s\" is ongeldig.",locationCode);
+      break;
+    case MODE_NL_BUS:
+      snprintf(msg,sizeof(msg),"OVAPI TPC code \"%s\" is ongeldig.",locationCode);
+      break;
+    default:
+      strcpy(msg,"Invalid location code.");
       break;
   }
   centreText(msg,-1);
@@ -1384,6 +1443,8 @@ void resetLocationIds() {
   railIsSet = false;
   tubeIsSet = false;
   busIsSet = false;
+  nlTrainIsSet = false;
+  nlBusIsSet = false;
 }
 
 void saveFirmwareInfo() {
@@ -1393,7 +1454,7 @@ void saveFirmwareInfo() {
 
 // Write a default config file so that the Web GUI works initially (force Tube mode if no NR token)
 void writeDefaultConfig() {
-  String defaultConfig = "{\"crs\":\"\",\"station\":\"\",\"lat\":0,\"lon\":0,\"weather\":true,\"sleep\":false,\"showDate\":false,\"showBus\":false,\"update\":true,\"sleepStarts\":\"23:00\",\"sleepEnds\":\"08:00\",\"brightness\":20,\"fastRefresh\":true,\"tubeId\":\"\",\"tubeName\":\"\",\"mode\":" + String((!nrToken[0] && rdmDeparturesApiKey=="")?"1":"0") + "}";
+  String defaultConfig = "{\"crs\":\"\",\"station\":\"\",\"lat\":0,\"lon\":0,\"weather\":true,\"sleep\":false,\"showDate\":false,\"showBus\":false,\"update\":true,\"sleepStarts\":\"23:00\",\"sleepEnds\":\"08:00\",\"brightness\":20,\"fastRefresh\":true,\"tubeId\":\"\",\"tubeName\":\"\",\"nlTrainCode\":\"\",\"nlTrainName\":\"\",\"nsApiKey\":\"\",\"nlBusCode\":\"\",\"mode\":" + String((!nrToken[0] && rdmDeparturesApiKey=="")?"1":"0") + "}";
   saveFile("/config.json",defaultConfig);
   resetLocationIds();
   saveFirmwareInfo();
@@ -1412,22 +1473,21 @@ bool pruneFromPhrase(char* input, const char* target) {
 
 void loadSlot(JsonObjectConst slot, bool isDefault, boardModes requestedMode) {
   if (requestedMode == MODE_NEXTMODE) {
-    switch (boardMode) {
-      case MODE_RAIL:
-        if (tubeIsSet) boardMode = MODE_TUBE;
-        else if (busIsSet) boardMode = MODE_BUS;
+    const boardModes allModes[5] = { MODE_RAIL, MODE_TUBE, MODE_BUS, MODE_NL_TRAIN, MODE_NL_BUS };
+    const bool modeSet[5] = { railIsSet, tubeIsSet, busIsSet, nlTrainIsSet, nlBusIsSet };
+    int curIdx = 0;
+    for (int i = 0; i < 5; i++) {
+      if (allModes[i] == boardMode) { curIdx = i; break; }
+    }
+    for (int offset = 1; offset <= 5; offset++) {
+      int nextIdx = (curIdx + offset) % 5;
+      if (modeSet[nextIdx]) {
+        boardMode = allModes[nextIdx];
         break;
-      case MODE_TUBE:
-        if (busIsSet) boardMode = MODE_BUS;
-        else if (railIsSet) boardMode = MODE_RAIL;
-        break;
-      case MODE_BUS:
-        if (railIsSet) boardMode = MODE_RAIL;
-        else if (tubeIsSet) boardMode = MODE_TUBE;
-        break;
+      }
     }
   } else {
-    if (slot["mode"].is<int>()) boardMode = slot["mode"];
+    if (slot["mode"].is<int>()) boardMode = static_cast<boardModes>(slot["mode"].as<int>());
     else if (slot["tube"].is<bool>()) boardMode = slot["tube"] ? MODE_TUBE : MODE_RAIL; // handle legacy v1.x config
   }
 
@@ -1473,6 +1533,61 @@ void loadSlot(JsonObjectConst slot, bool isDefault, boardModes requestedMode) {
       }
       break;
 
+    case MODE_NL_TRAIN:
+      if (slot["nlTrainCode"].is<const char*>()) {
+        nlConfig.nlTrainCode = slot["nlTrainCode"] | "";
+        nlConfig.nlTrainCode.trim();
+      }
+      if (slot["nsApiKey"].is<const char*>()) {
+        nlConfig.nsApiKey = slot["nsApiKey"] | "";
+        nlConfig.nsApiKey.trim();
+      }
+      if (isDefault) {
+        if (slot["nlTrainName"].is<const char*>()) {
+          nlConfig.nlTrainName = slot["nlTrainName"] | "";
+          nlConfig.nlTrainName.trim();
+        }
+        if (slot["nlTrainLat"].is<float>()) locationLat = slot["nlTrainLat"]; else locationLat = nlConfig.nlTrainLat;
+        if (slot["nlTrainLon"].is<float>()) locationLon = slot["nlTrainLon"]; else locationLon = nlConfig.nlTrainLon;
+      } else {
+        if (slot["name"].is<const char*>()) {
+          nlConfig.nlTrainName = slot["name"] | "";
+          nlConfig.nlTrainName.trim();
+        }
+        if (slot["lat"].is<float>()) locationLat = slot["lat"]; else locationLat = 0;
+        if (slot["lon"].is<float>()) locationLon = slot["lon"]; else locationLon = 0;
+      }
+      nlTrainNameResolvedCode = "";
+      nlCachedFormationKey = "";
+      nlCachedFormationUnits.clear();
+      strlcpy(locationCode, nlConfig.nlTrainCode.c_str(), sizeof(locationCode));
+      if (nlConfig.nlTrainName.length() > 0) {
+        strlcpy(locationName, nlConfig.nlTrainName.c_str(), sizeof(locationName));
+      } else {
+        snprintf(locationName, sizeof(locationName), "NS %s", nlConfig.nlTrainCode.c_str());
+      }
+      locationFilter[0] = '\0';
+      callingCrsCode[0] = '\0';
+      callingStation[0] = '\0';
+      break;
+
+    case MODE_NL_BUS:
+      if (slot["nlBusCode"].is<const char*>()) {
+        nlConfig.nlBusCode = slot["nlBusCode"] | "";
+        nlConfig.nlBusCode.trim();
+      }
+      strlcpy(locationCode, nlConfig.nlBusCode.c_str(), sizeof(locationCode));
+      snprintf(locationName, sizeof(locationName), "Halte %s", nlConfig.nlBusCode.c_str());
+      nlBusStopName[0] = '\0';
+      locationFilter[0] = '\0';
+      callingCrsCode[0] = '\0';
+      callingStation[0] = '\0';
+      locationLat = 0;
+      locationLon = 0;
+      break;
+
+    default:
+      break;
   }
 }
 
@@ -1487,6 +1602,13 @@ void loadConfig(bool coldBoot = false, boardModes requestedMode = MODE_LOADCONFI
   strcpy(lineDirection,"");
 
   timezone = String(ukTimezone);
+  nlConfig.nlTrainCode = "";
+  nlConfig.nlTrainName = "";
+  nlConfig.nsApiKey = "";
+  nlConfig.nlBusCode = "";
+  nlConfig.nlTrainLat = 0;
+  nlConfig.nlTrainLon = 0;
+  nlTrainNameResolvedCode = "";
   resetLocationIds();
 
   schedulerActive = false;
@@ -1503,6 +1625,19 @@ void loadConfig(bool coldBoot = false, boardModes requestedMode = MODE_LOADCONFI
         if (settings["crs"].is<const char*>() && strlen(settings["crs"])) railIsSet = true; else railIsSet = false;
         if (settings["tubeId"].is<const char*>() && strlen(settings["tubeId"])) tubeIsSet = true; else tubeIsSet = false;
         if (settings["busId"].is<const char*>() && strlen(settings["busId"])) busIsSet = true; else busIsSet = false;
+
+        nlConfig.nlTrainCode = doc["nlTrainCode"] | "";
+        nlConfig.nlTrainName = doc["nlTrainName"] | "";
+        nlConfig.nsApiKey = doc["nsApiKey"] | "";
+        nlConfig.nlBusCode = doc["nlBusCode"] | "";
+        if (doc["nlTrainLat"].is<float>()) nlConfig.nlTrainLat = doc["nlTrainLat"];
+        if (doc["nlTrainLon"].is<float>()) nlConfig.nlTrainLon = doc["nlTrainLon"];
+        nlConfig.nlTrainCode.trim();
+        nlConfig.nlTrainName.trim();
+        nlConfig.nsApiKey.trim();
+        nlConfig.nlBusCode.trim();
+        nlTrainIsSet = (nlConfig.nlTrainCode.length() > 0);
+        nlBusIsSet = (nlConfig.nlBusCode.length() > 0);
 
         if (settings["hostname"].is<const char*>())   strlcpy(hostname, settings["hostname"], sizeof(hostname));
         if (settings["wsdlHost"].is<const char*>())   strlcpy(wsdlHost, settings["wsdlHost"], sizeof(wsdlHost));
@@ -1562,7 +1697,7 @@ void loadConfig(bool coldBoot = false, boardModes requestedMode = MODE_LOADCONFI
         if (settings["rssPriority"].is<bool>())       rssPriority = settings["rssPriority"];
 
         if (requestedMode != MODE_NEXTMODE) {
-          if (settings["mode"].is<int>())             boardMode = settings["mode"];
+          if (settings["mode"].is<int>())             boardMode = static_cast<boardModes>(settings["mode"].as<int>());
           else if (settings["tube"].is<bool>())       boardMode = settings["tube"] ? MODE_TUBE : MODE_RAIL; // handle legacy v1.x config
         }
 
@@ -1758,6 +1893,7 @@ void softResetBoard(boardModes requestedMode) {
   prevScrollStopsLength = 0;
   isShowingVia = false;
   line3Service = 0;
+  line2ShowsNextTrain = false;
   prevService = 0;
   fetchComplete = false;
   currentServiceId[0] = '\0';
@@ -1771,12 +1907,12 @@ void softResetBoard(boardModes requestedMode) {
 
   if (rssEnabled && prevRssUrl != rssURL) {
     rssMessage[0] = '\0';
-    if (boardMode == MODE_RAIL || boardMode == MODE_TUBE) {
+    if (boardMode == MODE_RAIL || boardMode == MODE_TUBE || boardMode == MODE_NL_TRAIN) {
       prevProgressBarPosition = 95;
       progressBar("Updating RSS headlines feed",50);
       updateRssFeed();
     }
-  } else if (rssEnabled && previousMode != boardMode && boardMode != MODE_BUS) {
+  } else if (rssEnabled && previousMode != boardMode && boardMode != MODE_BUS && boardMode != MODE_NL_BUS) {
     buildRssMessage();
   }
 
@@ -1807,6 +1943,18 @@ void softResetBoard(boardModes requestedMode) {
       // Create a cleaned filter
       busdata.cleanFilter(locationFilter,locationCleanFilter,sizeof(locationFilter));
       break;
+
+    case MODE_NL_TRAIN:
+      checkWeatherUpdate(prevLat,prevLon);
+      progressBar("Initialiseren NS API",70);
+      break;
+
+    case MODE_NL_BUS:
+      progressBar("Initialiseren OVAPI",70);
+      break;
+
+    default:
+      break;
   }
   station.numServices=0;
   messages.numMessages=0;
@@ -1827,7 +1975,7 @@ void switchToNextMode() {
     softResetBoard(MODE_LOADCONFIG);
   }
   else if (schedulerActive) softResetBoard(MODE_NEXTSCHEDULE);
-  else if (railIsSet+tubeIsSet+busIsSet > 1) softResetBoard(MODE_NEXTMODE); // Check there's at least two configured modes
+  else if ((railIsSet + tubeIsSet + busIsSet + nlTrainIsSet + nlBusIsSet) > 1) softResetBoard(MODE_NEXTMODE); // Check there's at least two configured modes
 }
 
 // WiFiManager callback, entered config mode
@@ -1914,22 +2062,26 @@ void drawPrimaryService(bool showVia) {
   int destPos;
   char clipDestination[MAXLOCATIONSIZE+5];
   char etd[16];
-  char plat[9];
+  char plat[12];
 
   u8g2.setFont(NatRailTall12);
   blankArea(0,LINE1,256,LINE2-LINE1);
   destPos = u8g2.drawStr(0,LINE1-1,station.service[0].sTime) + 6;
-  if (isDigit(station.service[0].etd[0])) sprintf(etd,"Exp %s",station.service[0].etd);
+  if (isDigit(station.service[0].etd[0])) sprintf(etd,(boardMode == MODE_NL_TRAIN) ? "Verw. %s" : "Exp %s",station.service[0].etd);
   else strcpy(etd,station.service[0].etd);
-  int etdWidth = getStringWidth(etd) + (etd[strlen(etd)-1]=='1'?1:0);
-  u8g2.drawStr(SCREEN_WIDTH - etdWidth,LINE1-1,etd);
+  int etdWidth = 0;
+  if (etd[0] != '\0') {
+    etdWidth = getStringWidth(etd) + (etd[strlen(etd)-1]=='1'?1:0);
+    u8g2.drawStr(SCREEN_WIDTH - etdWidth,LINE1-1,etd);
+  }
   int spaceAvailable = SCREEN_WIDTH - destPos - etdWidth - 6;
 
   if (station.platformAvailable && station.service[0].platform[0] && station.service[0].serviceType == TRAIN && !hidePlatform) {
-    sprintf(plat,"Plat %.3s",station.service[0].platform);
-    int platWidth = getStringWidth(plat) + (plat[strlen(plat)-1]=='1'?1:0);;
-    u8g2.drawStr(SCREEN_WIDTH - etdWidth - platWidth - 7,LINE1-1,plat);
-    spaceAvailable-=(platWidth+7);
+    sprintf(plat,(boardMode == MODE_NL_TRAIN) ? "Spoor %.3s" : "Plat %.3s",station.service[0].platform);
+    int platWidth = getStringWidth(plat) + (plat[strlen(plat)-1]=='1'?1:0);
+    int gap = (etdWidth > 0) ? 7 : 0;
+    u8g2.drawStr(SCREEN_WIDTH - etdWidth - gap - platWidth,LINE1-1,plat);
+    spaceAvailable -= (platWidth + gap);
   }
 
   if (showVia) strcpy(clipDestination,station.service[0].via);
@@ -1953,20 +2105,24 @@ void drawPrimaryService(bool showVia) {
 // Draw the secondary service line
 void drawServiceLine(int line, int y) {
   char clipDestination[MAXLOCATIONSIZE+5];
-  char ordinal[5];
-  char plat[9];
+  char ordinal[6];
+  char plat[12];
   int destPos;
 
-  switch (line) {
-    case 1:
-      strcpy(ordinal,"2nd ");
-      break;
-    case 2:
-      strcpy(ordinal,"3rd ");
-      break;
-    default:
-      sprintf(ordinal,"%dth ",line+1);
-      break;
+  if (boardMode == MODE_NL_TRAIN) {
+    sprintf(ordinal,"%de ",line+1);
+  } else {
+    switch (line) {
+      case 1:
+        strcpy(ordinal,"2nd ");
+        break;
+      case 2:
+        strcpy(ordinal,"3rd ");
+        break;
+      default:
+        sprintf(ordinal,"%dth ",line+1);
+        break;
+    }
   }
 
   u8g2.setFont(NatRailSmall9);
@@ -1980,17 +2136,21 @@ void drawServiceLine(int line, int y) {
       destPos = u8g2.drawStr(21,y-1,station.service[line].sTime) + 25;
     }
     char etd[16];
-    if (isDigit(station.service[line].etd[0])) sprintf(etd,"Exp %s",station.service[line].etd);
+    if (isDigit(station.service[line].etd[0])) sprintf(etd,(boardMode == MODE_NL_TRAIN) ? "Verw. %s" : "Exp %s",station.service[line].etd);
     else strcpy(etd,station.service[line].etd);
-    int etdWidth = getStringWidth(etd) + (etd[strlen(etd)-1]=='1'?1:0);
-    u8g2.drawStr(SCREEN_WIDTH - etdWidth,y-1,etd);
+    int etdWidth = 0;
+    if (etd[0] != '\0') {
+      etdWidth = getStringWidth(etd) + (etd[strlen(etd)-1]=='1'?1:0);
+      u8g2.drawStr(SCREEN_WIDTH - etdWidth,y-1,etd);
+    }
     int spaceAvailable = SCREEN_WIDTH - destPos - etdWidth - 6;
 
     if (station.platformAvailable && !hidePlatform && station.service[line].platform[0] && station.service[line].serviceType == TRAIN) {
-      sprintf(plat,"Plat %.3s",station.service[line].platform);
+      sprintf(plat,(boardMode == MODE_NL_TRAIN) ? "Spoor %.3s" : "Plat %.3s",station.service[line].platform);
       int platWidth = getStringWidth(plat) + (plat[strlen(plat)-1]=='1'?1:0);
-      u8g2.drawStr(SCREEN_WIDTH - etdWidth - platWidth - 7,y-1,plat);
-      spaceAvailable-=(platWidth+7);
+      int gap = (etdWidth > 0) ? 7 : 0;
+      u8g2.drawStr(SCREEN_WIDTH - etdWidth - gap - platWidth,y-1,plat);
+      spaceAvailable -= (platWidth + gap);
     }
     // work out if we need to clip the destination
     strcpy(clipDestination,station.service[line].destination);
@@ -2010,7 +2170,8 @@ void drawServiceLine(int line, int y) {
       centreText(weatherMsg,y-1);
     } else {
       // We're showing the mandatory attribution
-      centreText(useRDMclient?rdgAttribution:nrAttributionn,y-1);
+      if (boardMode == MODE_NL_TRAIN) centreText(nsAttribution,y-1);
+      else centreText(useRDMclient?rdgAttribution:nrAttributionn,y-1);
     }
   }
 }
@@ -2064,7 +2225,7 @@ void drawStationBoard() {
         }
         if (station.calling[0]) {
           // Add the calling stops message
-          sprintf(line2[numMessages],"Calling at: %s",station.calling);
+          sprintf(line2[numMessages],(boardMode == MODE_NL_TRAIN) ? "Via: %s" : "Calling at: %s",station.calling);
           numMessages++;
         }
         if (strcmp(station.origin, station.location)==0) {
@@ -2128,7 +2289,16 @@ void drawStationBoard() {
                 if (station.coach[i].data & 8) line2[numMessages][p++] = '\xD3'; // Wheelchair icon
                 else if (station.coach[i].data & 4) line2[numMessages][p++] = '\xD5'; // Toilet icon
                 line2[numMessages][p++] = '\xC7';
-                if (i < station.service[0].trainLength-1) line2[numMessages][p++] = '\xD2';
+                if (i < station.service[0].trainLength-1) {
+                  if (station.coach[i].data & 16) {
+                    // Coupled trainset boundary: end current trainset and start next one
+                    line2[numMessages][p++] = '\xD8';
+                    line2[numMessages][p++] = ' ';
+                    line2[numMessages][p++] = '\xD7';
+                  } else {
+                    line2[numMessages][p++] = '\xD2';
+                  }
+                }
               }
             } else {
               // Add the number of carriages
@@ -2136,26 +2306,31 @@ void drawStationBoard() {
                 line2[numMessages][p++] = '\xC7';
                 line2[numMessages][p++] = '\xC7';
                 line2[numMessages][p++] = '\xC7';
-                if (i < station.service[0].trainLength-1) line2[numMessages][p++] = '\xD2';
+                if (i < station.service[0].trainLength-1) {
+                  if (station.coach[i].data & 16) {
+                    // Coupled trainset boundary: end current trainset and start next one
+                    line2[numMessages][p++] = '\xD8';
+                    line2[numMessages][p++] = ' ';
+                    line2[numMessages][p++] = '\xD7';
+                  } else {
+                    line2[numMessages][p++] = '\xD2';
+                  }
+                }
               }
             }
             line2[numMessages][p++] = '\xD8';
             line2[numMessages][p] = '\0';
             numMessages++;
           } else {
-            sprintf(line2[numMessages],"This train is formed of %d coaches.",station.service[0].trainLength);
+            sprintf(line2[numMessages], (boardMode == MODE_NL_TRAIN) ? "Deze trein heeft %d rijtuigen." : "This train is formed of %d coaches.", station.service[0].trainLength);
             numMessages++;
           }
         }
       }
-
-      if (noScrolling && station.numServices>1) {
-        drawServiceLine(1,LINE2);
-      }
     } else {
       blankArea(0,LINE2,256,LINE4-LINE2);
       u8g2.setFont(NatRailTall12);
-      centreText("There are no scheduled services at this station.",LINE1-1);
+      centreText((boardMode == MODE_NL_TRAIN) ? "Geen vertrekkende treinen gevonden." : "There are no scheduled services at this station.",LINE1-1);
     }
   } else {
     msgLine = LINE4;
@@ -2187,6 +2362,27 @@ void drawStationBoard() {
     strcpy(line2[numMessages++],rssMessage);
   }
 
+  // Use LINE2 for the 2nd service when scrolling is off, or in NL Train mode when there are no via/messages
+  if (!noServiceClockIsActive && station.numServices > 0) {
+    bool prevLine2Next = line2ShowsNextTrain;
+    line2ShowsNextTrain = noScrolling || (boardMode == MODE_NL_TRAIN && numMessages == 0);
+    if (line2ShowsNextTrain) {
+      blankArea(0, LINE2, 256, 10);
+      if (station.numServices > 1) {
+        drawServiceLine(1, LINE2);
+      }
+      if (!prevLine2Next || line3Service < 2) {
+        line3Service = 1; // Next scroll on LINE3 starts at service 2 (3rd train)
+        serviceTimer = 0;
+      }
+    } else if (prevLine2Next) {
+      blankArea(0, LINE2, 256, 10);
+      timer = 0; // Start scrolling messages immediately on LINE2
+    }
+  } else {
+    line2ShowsNextTrain = noScrolling;
+  }
+
   // Setup for the first message to rollover to
   isScrollingStops=false;
   currentMessage=numMessages-1;
@@ -2195,8 +2391,764 @@ void drawStationBoard() {
   u8g2.sendBuffer();
 }
 
+/*
+ * Dutch (NL) API clients: NS Reisinformatie API v2 (Mode 3) & OVAPI (Mode 4)
+ */
+
+// Convert common UTF-8 Dutch/European diacritics to plain ASCII for U8g2 non-Unicode fonts
+String sanitizeDutchAscii(const String &input) {
+  String out;
+  out.reserve(input.length());
+  for (size_t i = 0; i < input.length(); ++i) {
+    uint8_t c = static_cast<uint8_t>(input[i]);
+    if (c >= 0x20 && c <= 0x7E) {
+      out += static_cast<char>(c);
+    } else if (c == 0xC3 && (i + 1) < input.length()) {
+      uint8_t n = static_cast<uint8_t>(input[++i]);
+      if (n >= 0x80 && n <= 0x85) out += 'A';
+      else if (n == 0x87) out += 'C';
+      else if (n >= 0x88 && n <= 0x8B) out += 'E';
+      else if (n >= 0x8C && n <= 0x8F) out += 'I';
+      else if (n == 0x91) out += 'N';
+      else if (n >= 0x92 && n <= 0x96) out += 'O';
+      else if (n >= 0x99 && n <= 0x9C) out += 'U';
+      else if (n == 0x9F) out += "ss";
+      else if (n >= 0xA0 && n <= 0xA5) out += 'a';
+      else if (n == 0xA7) out += 'c';
+      else if (n >= 0xA8 && n <= 0xAB) out += 'e';
+      else if (n >= 0xAC && n <= 0xAF) out += 'i';
+      else if (n == 0xB1) out += 'n';
+      else if (n >= 0xB2 && n <= 0xB6) out += 'o';
+      else if (n >= 0xB9 && n <= 0xBC) out += 'u';
+      else if (n == 0xBD || n == 0xBF) out += 'y';
+    } else if ((c & 0xE0) == 0xC0 && (i + 1) < input.length()) {
+      ++i; // Skip other 2-byte UTF-8 sequence
+    } else if ((c & 0xF0) == 0xE0 && (i + 2) < input.length()) {
+      i += 2; // Skip 3-byte UTF-8 sequence
+    } else if ((c & 0xF8) == 0xF0 && (i + 3) < input.length()) {
+      i += 3; // Skip 4-byte UTF-8 sequence
+    }
+  }
+  out.trim();
+  return out;
+}
+
+bool isAllDigits(const String &s) {
+  if (s.length() == 0) return false;
+  for (size_t i = 0; i < s.length(); ++i) {
+    if (!isDigit(static_cast<unsigned char>(s[i]))) return false;
+  }
+  return true;
+}
+
+int calcIsoDelayMinutes(const String &plannedDT, const String &actualDT) {
+  if (plannedDT.length() < 16 || actualDT.length() < 16) return 0;
+  int pH = 0, pM = 0, aH = 0, aM = 0;
+  if (sscanf(plannedDT.substring(11, 16).c_str(), "%d:%d", &pH, &pM) != 2) return 0;
+  if (sscanf(actualDT.substring(11, 16).c_str(), "%d:%d", &aH, &aM) != 2) return 0;
+  int diff = (aH * 60 + aM) - (pH * 60 + pM);
+  if (diff < -720) diff += 1440;
+  else if (diff > 720) diff -= 1440;
+  return (diff > 0) ? diff : 0;
+}
+
+String urlEncode(const String &str) {
+  String encoded;
+  encoded.reserve(str.length() * 2);
+  const char hex[] = "0123456789ABCDEF";
+  for (size_t i = 0; i < str.length(); ++i) {
+    unsigned char c = static_cast<unsigned char>(str[i]);
+    if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
+      encoded += static_cast<char>(c);
+    } else {
+      encoded += '%';
+      encoded += hex[(c >> 4) & 0x0F];
+      encoded += hex[c & 0x0F];
+    }
+  }
+  return encoded;
+}
+
+// Resolve full NS station name from UIC/station code when nlTrainName is not stored yet
+void resolveNlStationName() {
+  if (nlConfig.nlTrainName.length() > 0 || nlConfig.nlTrainCode.length() == 0 || nlConfig.nsApiKey.length() == 0) return;
+  if (nlTrainNameResolvedCode == nlConfig.nlTrainCode) return;
+  nlTrainNameResolvedCode = nlConfig.nlTrainCode;
+
+  String url = "https://gateway.apiportal.ns.nl/reisinformatie-api/api/v2/stations?q=" + urlEncode(nlConfig.nlTrainCode) + "&limit=10&countryCodes=NL";
+
+  WiFiClientSecure client;
+  client.setInsecure();
+  HTTPClient http;
+  http.useHTTP10(true);
+  http.setTimeout(6000);
+
+  if (!http.begin(client, url)) return;
+  http.addHeader("Ocp-Apim-Subscription-Key", nlConfig.nsApiKey);
+  http.addHeader("Accept", "application/json");
+  http.addHeader("Accept-Encoding", "identity");
+
+  int httpCode = http.GET();
+  if (httpCode != HTTP_CODE_OK) {
+    http.end();
+    return;
+  }
+
+  JsonDocument filter;
+  filter["payload"][0]["code"] = true;
+  filter["payload"][0]["UICCode"] = true;
+  filter["payload"][0]["namen"]["lang"] = true;
+  filter["payload"][0]["lat"] = true;
+  filter["payload"][0]["lng"] = true;
+
+  JsonDocument doc;
+  DeserializationError err = deserializeJson(doc, http.getStream(), DeserializationOption::Filter(filter));
+  http.end();
+  if (err) return;
+
+  JsonArray stations = doc["payload"].as<JsonArray>();
+  String fallbackName = "";
+  for (JsonObject st : stations) {
+    String uic = st["UICCode"] | "";
+    String code = st["code"] | "";
+    String longName = st["namen"]["lang"] | "";
+    if (longName.length() == 0) continue;
+    if (fallbackName.length() == 0) fallbackName = longName;
+    if (uic.equalsIgnoreCase(nlConfig.nlTrainCode) || code.equalsIgnoreCase(nlConfig.nlTrainCode)) {
+      nlConfig.nlTrainName = longName;
+      if (locationLat == 0 && st["lat"].is<float>()) locationLat = st["lat"];
+      if (locationLon == 0 && st["lng"].is<float>()) locationLon = st["lng"];
+      return;
+    }
+  }
+  if (fallbackName.length() > 0 && stations.size() == 1) {
+    nlConfig.nlTrainName = fallbackName;
+  }
+}
+
+bool isNlFormationTrainCategory(const String &cat) {
+  return cat.equalsIgnoreCase("IC") ||
+         cat.equalsIgnoreCase("ICD") ||
+         cat.equalsIgnoreCase("ECD") ||
+         cat.equalsIgnoreCase("ECC") ||
+         cat.equalsIgnoreCase("EST") ||
+         cat.equalsIgnoreCase("ICE") ||
+         cat.equalsIgnoreCase("EC") ||
+         cat.equalsIgnoreCase("INT") ||
+         cat.equalsIgnoreCase("ICN") ||
+         cat.equalsIgnoreCase("NJ") ||
+         cat.equalsIgnoreCase("TGV") ||
+         cat.equalsIgnoreCase("THA") ||
+         cat.equalsIgnoreCase("EIC");
+}
+
+// Fetch per-trainset carriage counts for the primary NS train via Virtual Train API (/virtual-train-api/v1/trein)
+std::vector<int> fetchNlTrainUnits(const String &trainNumber, const String &plannedDT) {
+  std::vector<int> units;
+  if (trainNumber.length() == 0 || nlConfig.nsApiKey.length() == 0) {
+    strlcpy(nlLastJourneyStatus, "NO#", sizeof(nlLastJourneyStatus));
+    return units;
+  }
+
+  String cacheKey = nlConfig.nlTrainCode + "|" + trainNumber + "|" + plannedDT;
+  if (!nlCachedFormationUnits.empty() && cacheKey == nlCachedFormationKey && (millis() - nlCachedFormationTime) < 180000UL) {
+    String summary = "C:";
+    for (size_t i = 0; i < nlCachedFormationUnits.size(); ++i) {
+      if (i > 0) summary += "+";
+      summary += String(nlCachedFormationUnits[i]);
+    }
+    strlcpy(nlLastJourneyStatus, summary.c_str(), sizeof(nlLastJourneyStatus));
+    return nlCachedFormationUnits;
+  }
+
+  String url = "https://gateway.apiportal.ns.nl/virtual-train-api/v1/trein?lang=NL&ids=" + urlEncode(trainNumber);
+
+  WiFiClientSecure client;
+  client.setInsecure();
+  HTTPClient http;
+  http.useHTTP10(true);
+  http.setTimeout(8000);
+
+  if (!http.begin(client, url)) {
+    strlcpy(nlLastJourneyStatus, "BEG", sizeof(nlLastJourneyStatus));
+    return units;
+  }
+  http.addHeader("Ocp-Apim-Subscription-Key", nlConfig.nsApiKey);
+  http.addHeader("Accept", "application/json");
+  http.addHeader("Accept-Encoding", "identity");
+
+  int httpCode = http.GET();
+  if (httpCode != HTTP_CODE_OK) {
+    snprintf(nlLastJourneyStatus, sizeof(nlLastJourneyStatus), "VT:H%d", httpCode);
+    http.end();
+    return units;
+  }
+
+  WiFiClient &stream = http.getStream();
+  unsigned long waitStart = millis();
+  while (!stream.available() && stream.connected() && (millis() - waitStart) < 2000) {
+    delay(5);
+  }
+  while (stream.available() && isspace(stream.peek())) {
+    stream.read();
+  }
+  bool isArray = (stream.available() && stream.peek() == '[');
+
+  // Strict ArduinoJson filter: keep only lengte and materieeldelen[].bakken (as empty objects for size) + lengte
+  JsonDocument filter;
+  if (isArray) {
+    filter[0]["lengte"] = true;
+    filter[0]["materieeldelen"][0]["lengte"] = true;
+    filter[0]["materieeldelen"][0]["bakken"][0]["_"] = true;
+  } else {
+    filter["lengte"] = true;
+    filter["materieeldelen"][0]["lengte"] = true;
+    filter["materieeldelen"][0]["bakken"][0]["_"] = true;
+  }
+
+  JsonDocument doc;
+  DeserializationError err = deserializeJson(doc, stream, DeserializationOption::Filter(filter));
+  http.end();
+
+  if (err) {
+    snprintf(nlLastJourneyStatus, sizeof(nlLastJourneyStatus), "VT:%.8s", err.c_str());
+    return units;
+  }
+
+  JsonObject trainObj = isArray ? doc[0].as<JsonObject>() : doc.as<JsonObject>();
+  if (trainObj.isNull()) {
+    strlcpy(nlLastJourneyStatus, "VT:EMPTY", sizeof(nlLastJourneyStatus));
+    return units;
+  }
+
+  if (trainObj["materieeldelen"].is<JsonArray>()) {
+    JsonArray parts = trainObj["materieeldelen"].as<JsonArray>();
+    for (JsonObject part : parts) {
+      int partLen = 0;
+      if (part["bakken"].is<JsonArray>()) {
+        partLen = (int)part["bakken"].as<JsonArray>().size();
+      }
+      if (partLen <= 0) {
+        partLen = part["lengte"] | 0;
+      }
+      if (partLen > 0) {
+        units.push_back(partLen);
+      }
+    }
+  } else if (trainObj["materieeldelen"].is<JsonObject>()) {
+    JsonObject part = trainObj["materieeldelen"].as<JsonObject>();
+    int partLen = 0;
+    if (part["bakken"].is<JsonArray>()) {
+      partLen = (int)part["bakken"].as<JsonArray>().size();
+    }
+    if (partLen <= 0) partLen = part["lengte"] | 0;
+    if (partLen > 0) units.push_back(partLen);
+  }
+
+  if (units.empty()) {
+    int topLen = trainObj["lengte"] | 0;
+    if (topLen > 0) units.push_back(topLen);
+  }
+
+  String summary = "VT:";
+  if (units.empty()) {
+    summary += "0";
+  } else {
+    for (size_t i = 0; i < units.size(); ++i) {
+      if (i > 0) summary += "+";
+      summary += String(units[i]);
+    }
+  }
+  strlcpy(nlLastJourneyStatus, summary.c_str(), sizeof(nlLastJourneyStatus));
+
+  if (!units.empty()) {
+    nlCachedFormationKey = cacheKey;
+    nlCachedFormationUnits = units;
+    nlCachedFormationTime = millis();
+  }
+  return units;
+}
+
+// Mode 3: NS Treinen (NS Reisinformatie API v2)
+int fetchNlTrainDepartures() {
+  unsigned long perfTimer = millis();
+  jsonKeyBuffer.lastResultMessage[0] = '\0';
+
+  if (nlConfig.nlTrainCode.length() == 0) {
+    strlcpy(jsonKeyBuffer.lastResultMessage, "NS: Geen stationcode ingesteld", sizeof(jsonKeyBuffer.lastResultMessage));
+    return UPD_DATA_ERROR;
+  }
+  if (nlConfig.nsApiKey.length() == 0) {
+    strlcpy(jsonKeyBuffer.lastResultMessage, "NS: Geen API key ingesteld", sizeof(jsonKeyBuffer.lastResultMessage));
+    return UPD_UNAUTHORISED;
+  }
+
+  // If only a code/UIC was saved (legacy config or manual entry), resolve the full station name once
+  resolveNlStationName();
+
+  // Auto-detect UIC code (digits only) vs station code (letters)
+  String queryParam = isAllDigits(nlConfig.nlTrainCode)
+    ? ("uicCode=" + nlConfig.nlTrainCode)
+    : ("station=" + nlConfig.nlTrainCode);
+  String url = "https://gateway.apiportal.ns.nl/reisinformatie-api/api/v2/departures?" + queryParam + "&maxJourneys=9";
+
+  WiFiClientSecure client;
+  client.setInsecure();
+  HTTPClient http;
+  http.useHTTP10(true);
+  http.setTimeout(8000);
+
+  if (!http.begin(client, url)) {
+    strlcpy(jsonKeyBuffer.lastResultMessage, "NS: HTTP begin failed", sizeof(jsonKeyBuffer.lastResultMessage));
+    return UPD_NO_RESPONSE;
+  }
+
+  http.addHeader("Ocp-Apim-Subscription-Key", nlConfig.nsApiKey);
+  http.addHeader("Accept", "application/json");
+  http.addHeader("Accept-Encoding", "identity");
+
+  int httpCode = http.GET();
+  if (httpCode <= 0) {
+    snprintf(jsonKeyBuffer.lastResultMessage, sizeof(jsonKeyBuffer.lastResultMessage), "NS: Connect error %d", httpCode);
+    http.end();
+    return (httpCode == HTTPC_ERROR_READ_TIMEOUT) ? UPD_TIMEOUT : UPD_NO_RESPONSE;
+  }
+  if (httpCode == 401 || httpCode == 403) {
+    snprintf(jsonKeyBuffer.lastResultMessage, sizeof(jsonKeyBuffer.lastResultMessage), "NS: HTTP %d (Unauthorised)", httpCode);
+    http.end();
+    return UPD_UNAUTHORISED;
+  }
+  if (httpCode != HTTP_CODE_OK) {
+    snprintf(jsonKeyBuffer.lastResultMessage, sizeof(jsonKeyBuffer.lastResultMessage), "NS: HTTP %d", httpCode);
+    http.end();
+    return UPD_HTTP_ERROR;
+  }
+
+  // Strict ArduinoJson filter to prevent ESP32 OOM
+  JsonDocument filter;
+  filter["payload"]["departures"][0]["direction"] = true;
+  filter["payload"]["departures"][0]["trainCategory"] = true;
+  filter["payload"]["departures"][0]["product"]["number"] = true;
+  filter["payload"]["departures"][0]["product"]["shortCategoryName"] = true;
+  filter["payload"]["departures"][0]["plannedDateTime"] = true;
+  filter["payload"]["departures"][0]["actualDateTime"] = true;
+  filter["payload"]["departures"][0]["plannedTrack"] = true;
+  filter["payload"]["departures"][0]["actualTrack"] = true;
+  filter["payload"]["departures"][0]["delayInMinutes"] = true;
+  filter["payload"]["departures"][0]["cancelled"] = true;
+  filter["payload"]["departures"][0]["routeStations"][0]["mediumName"] = true;
+
+  JsonDocument doc;
+  DeserializationError err = deserializeJson(doc, http.getStream(), DeserializationOption::Filter(filter));
+  http.end();
+
+  if (err) {
+    snprintf(jsonKeyBuffer.lastResultMessage, sizeof(jsonKeyBuffer.lastResultMessage), "NS JSON: %s", err.c_str());
+    return UPD_DATA_ERROR;
+  }
+
+  xfrStation.numServices = 0;
+  xfrStation.platformAvailable = true;
+  if (nlConfig.nlTrainName.length() > 0) {
+    String cleanStation = sanitizeDutchAscii(nlConfig.nlTrainName);
+    strlcpy(xfrStation.location, cleanStation.c_str(), sizeof(xfrStation.location));
+  } else {
+    snprintf(xfrStation.location, sizeof(xfrStation.location), "NS %s", nlConfig.nlTrainCode.c_str());
+  }
+  xfrMessages.numMessages = 0;
+
+  JsonArray departures = doc["payload"]["departures"].as<JsonArray>();
+  String firstTrainNumber = "";
+  String firstTrainCat = "";
+  String firstPlannedDT = "";
+  bool firstCancelled = false;
+  int idx = 0;
+  for (JsonObject dep : departures) {
+    if (idx >= MAXBOARDSERVICES) break;
+
+    rdiService &svc = xfrStation.service[idx];
+    memset(&svc, 0, sizeof(rdiService));
+
+    String plannedDT = dep["plannedDateTime"] | "";
+    String actualDT = dep["actualDateTime"] | "";
+    if (plannedDT.length() >= 16) {
+      strlcpy(svc.sTime, plannedDT.substring(11, 16).c_str(), sizeof(svc.sTime));
+    }
+
+    String trainCat = sanitizeDutchAscii(dep["trainCategory"] | "");
+    if (trainCat.length() == 0) {
+      trainCat = sanitizeDutchAscii(dep["product"]["shortCategoryName"] | "");
+    }
+    String direction = sanitizeDutchAscii(dep["direction"] | "");
+    String fullDest = (trainCat.length() > 0) ? (trainCat + " " + direction) : direction;
+    strlcpy(svc.destination, fullDest.c_str(), sizeof(svc.destination));
+
+    const char *actualTrack = dep["actualTrack"] | "";
+    const char *plannedTrack = dep["plannedTrack"] | "";
+    const char *track = (actualTrack[0] != '\0') ? actualTrack : plannedTrack;
+    strlcpy(svc.platform, track, sizeof(svc.platform));
+
+    bool cancelled = dep["cancelled"] | false;
+    svc.isCancelled = cancelled;
+
+    if (idx == 0) {
+      if (!dep["product"]["number"].isNull()) {
+        firstTrainNumber = dep["product"]["number"].as<String>();
+        firstTrainNumber.trim();
+      }
+      firstTrainCat = trainCat;
+      firstPlannedDT = plannedDT;
+      firstCancelled = cancelled;
+    }
+
+    int delayMins = 0;
+    if (dep["delayInMinutes"].is<int>()) {
+      delayMins = dep["delayInMinutes"].as<int>();
+    } else if (plannedDT.length() >= 16 && actualDT.length() >= 16) {
+      delayMins = calcIsoDelayMinutes(plannedDT, actualDT);
+    }
+
+    if (cancelled) {
+      svc.platform[0] = '\0'; // Do not show track number for cancelled trains
+      strlcpy(svc.etd, "Rijdt niet", sizeof(svc.etd));
+      svc.isDelayed = false;
+    } else if (delayMins > 0) {
+      snprintf(svc.etd, sizeof(svc.etd), "+%d min", delayMins);
+      svc.isDelayed = true;
+    } else {
+      svc.etd[0] = '\0'; // Do not show "Op tijd"
+      svc.isDelayed = false;
+    }
+
+    svc.serviceType = TRAIN;
+
+    // Skip "Via" stops for Sprinter trains; otherwise join routeStations[].mediumName
+    String shortCat = dep["product"]["shortCategoryName"] | "";
+    bool isSprinter = trainCat.equalsIgnoreCase("SPR") ||
+                      trainCat.equalsIgnoreCase("Sprinter") ||
+                      shortCat.indexOf("Sprinter") != -1;
+    if (!isSprinter) {
+      JsonArray routeStations = dep["routeStations"].as<JsonArray>();
+      bool firstStop = true;
+      for (JsonObject rs : routeStations) {
+        String stopName = sanitizeDutchAscii(rs["mediumName"] | "");
+        if (stopName.length() == 0) continue;
+        if (!firstStop) {
+          strlcat(svc.calling, ", ", sizeof(svc.calling));
+        }
+        strlcat(svc.calling, stopName.c_str(), sizeof(svc.calling));
+        firstStop = false;
+      }
+    }
+
+    idx++;
+  }
+  xfrStation.numServices = idx;
+  doc.clear(); // Free departures JSON before optional journey/stock HTTPS call
+
+  // Fetch carriage count (per-trainset formation) for primary train if IC/ICD/ECD/ECC/EST/ICE/etc.
+  strlcpy(nlLastJourneyStatus, "SKIP", sizeof(nlLastJourneyStatus));
+  if (xfrStation.numServices > 0 && !firstCancelled && firstTrainNumber.length() > 0 && isNlFormationTrainCategory(firstTrainCat)) {
+    std::vector<int> units = fetchNlTrainUnits(firstTrainNumber, firstPlannedDT);
+    int c = 0;
+    for (size_t u = 0; u < units.size() && c < MAXCOACHESPERSERVICE; ++u) {
+      int unitLen = units[u];
+      for (int k = 0; k < unitLen && c < MAXCOACHESPERSERVICE; ++k) {
+        snprintf(xfrStation.service[0].coach[c].number, sizeof(xfrStation.service[0].coach[c].number), "%d", c + 1);
+        // Mark the last carriage of a trainset when another coupled trainset follows
+        bool isUnitEnd = (k == unitLen - 1) && (u + 1 < units.size());
+        xfrStation.service[0].coach[c].data = isUnitEnd ? 16 : 0;
+        c++;
+      }
+    }
+    xfrStation.service[0].trainLength = c;
+  } else if (xfrStation.numServices > 0 && !firstCancelled && isNlFormationTrainCategory(firstTrainCat) && firstTrainNumber.length() == 0) {
+    strlcpy(nlLastJourneyStatus, "NO#", sizeof(nlLastJourneyStatus));
+  }
+
+  // Check whether the departure list changed compared to currently displayed board
+  bool changed = (xfrStation.numServices != station.numServices) ||
+                 (strcmp(xfrStation.location, station.location) != 0);
+  if (!changed && xfrStation.numServices > 0) {
+    if (strcmp(xfrStation.service[0].calling, station.calling) != 0 ||
+        xfrStation.service[0].trainLength != station.service[0].trainLength) changed = true;
+    for (int c = 0; c < xfrStation.service[0].trainLength && !changed; ++c) {
+      if (xfrStation.service[0].coach[c].data != station.coach[c].data) changed = true;
+    }
+    for (int i = 0; i < xfrStation.numServices && !changed; ++i) {
+      if (strcmp(xfrStation.service[i].sTime, station.service[i].sTime) != 0 ||
+          strcmp(xfrStation.service[i].destination, station.service[i].destination) != 0 ||
+          strcmp(xfrStation.service[i].platform, station.service[i].platform) != 0 ||
+          strcmp(xfrStation.service[i].etd, station.service[i].etd) != 0 ||
+          xfrStation.service[i].isCancelled != station.service[i].isCancelled) {
+        changed = true;
+      }
+    }
+  }
+
+  snprintf(jsonKeyBuffer.lastResultMessage, sizeof(jsonKeyBuffer.lastResultMessage),
+           "NS OK: %s N:%d L:%d(%s) T:%lums", changed ? "UP" : "NC", xfrStation.numServices,
+           (xfrStation.numServices > 0) ? xfrStation.service[0].trainLength : 0,
+           nlLastJourneyStatus, (unsigned long)(millis() - perfTimer));
+  return changed ? UPD_SUCCESS : UPD_NO_CHANGE;
+}
+
+void loadNlTrainDepartures(rdStation *dstStation, stnMessages *dstMessages) {
+  dstMessages->numMessages = 0;
+  dstStation->numServices = xfrStation.numServices;
+  strlcpy(dstStation->location, xfrStation.location, sizeof(dstStation->location));
+  dstStation->platformAvailable = xfrStation.platformAvailable;
+  dstStation->calling[0] = '\0';
+  dstStation->callingCrs[0] = '\0';
+  dstStation->origin[0] = '\0';
+  dstStation->originCrs[0] = '\0';
+  dstStation->serviceMessage[0] = '\0';
+  for (int c = 0; c < MAXCOACHESPERSERVICE; ++c) {
+    dstStation->coach[c].number[0] = '\0';
+    dstStation->coach[c].data = 0;
+  }
+
+  for (int i = 0; i < xfrStation.numServices; ++i) {
+    memset(&dstStation->service[i], 0, sizeof(rdService));
+    strlcpy(dstStation->service[i].sTime, xfrStation.service[i].sTime, sizeof(dstStation->service[i].sTime));
+    strlcpy(dstStation->service[i].destination, xfrStation.service[i].destination, sizeof(dstStation->service[i].destination));
+    strlcpy(dstStation->service[i].etd, xfrStation.service[i].etd, sizeof(dstStation->service[i].etd));
+    strlcpy(dstStation->service[i].platform, xfrStation.service[i].platform, sizeof(dstStation->service[i].platform));
+    dstStation->service[i].isCancelled = xfrStation.service[i].isCancelled;
+    dstStation->service[i].isDelayed = xfrStation.service[i].isDelayed;
+    dstStation->service[i].trainLength = xfrStation.service[i].trainLength;
+    dstStation->service[i].serviceType = xfrStation.service[i].serviceType;
+  }
+  if (xfrStation.numServices > 0) {
+    strlcpy(dstStation->calling, xfrStation.service[0].calling, sizeof(dstStation->calling));
+    for (int c = 0; c < MAXCOACHESPERSERVICE; ++c) {
+      strlcpy(dstStation->coach[c].number, xfrStation.service[0].coach[c].number, sizeof(dstStation->coach[c].number));
+      dstStation->coach[c].data = xfrStation.service[0].coach[c].data;
+    }
+  }
+}
+
+struct NlBusDeparture {
+  String lineNumber;
+  String destination;
+  String targetIso;
+  String targetTime;
+  String expectedTime;
+  bool isDriving = false;
+};
+
+// Mode 4: OVAPI Bussen
+int fetchNlBusDepartures() {
+  unsigned long perfTimer = millis();
+  jsonKeyBuffer.lastResultMessage[0] = '\0';
+  nlBusBoardChanged = false;
+
+  if (nlConfig.nlBusCode.length() == 0) {
+    strlcpy(jsonKeyBuffer.lastResultMessage, "OVAPI: Geen TPC code ingesteld", sizeof(jsonKeyBuffer.lastResultMessage));
+    return UPD_DATA_ERROR;
+  }
+
+  String url = "http://v0.ovapi.nl/tpc/" + nlConfig.nlBusCode + "/departures";
+
+  WiFiClient client;
+  HTTPClient http;
+  http.useHTTP10(true);
+  http.setTimeout(8000);
+
+  if (!http.begin(client, url)) {
+    strlcpy(jsonKeyBuffer.lastResultMessage, "OVAPI: HTTP begin failed", sizeof(jsonKeyBuffer.lastResultMessage));
+    return UPD_NO_RESPONSE;
+  }
+
+  http.addHeader("Accept", "application/json");
+  http.addHeader("Accept-Encoding", "identity");
+
+  int httpCode = http.GET();
+  if (httpCode <= 0) {
+    snprintf(jsonKeyBuffer.lastResultMessage, sizeof(jsonKeyBuffer.lastResultMessage), "OVAPI: Connect error %d", httpCode);
+    http.end();
+    return (httpCode == HTTPC_ERROR_READ_TIMEOUT) ? UPD_TIMEOUT : UPD_NO_RESPONSE;
+  }
+  if (httpCode != HTTP_CODE_OK) {
+    snprintf(jsonKeyBuffer.lastResultMessage, sizeof(jsonKeyBuffer.lastResultMessage), "OVAPI: HTTP %d", httpCode);
+    http.end();
+    return UPD_HTTP_ERROR;
+  }
+
+  // Strict ArduinoJson filter with wildcard for dynamic TPC code and Passes
+  JsonDocument filter;
+  filter["*"]["Stop"]["TimingPointName"] = true;
+  JsonObject passFilter = filter["*"]["Passes"]["*"].to<JsonObject>();
+  passFilter["LinePublicNumber"] = true;
+  passFilter["DestinationName50"] = true;
+  passFilter["LineName"] = true;
+  passFilter["LineDirection"] = true;
+  passFilter["TargetDepartureTime"] = true;
+  passFilter["ExpectedDepartureTime"] = true;
+  passFilter["JourneyStopType"] = true;
+  passFilter["TripStopStatus"] = true;
+
+  JsonDocument doc;
+  DeserializationError err = deserializeJson(doc, http.getStream(), DeserializationOption::Filter(filter));
+  http.end();
+
+  if (err) {
+    snprintf(jsonKeyBuffer.lastResultMessage, sizeof(jsonKeyBuffer.lastResultMessage), "OVAPI JSON: %s", err.c_str());
+    return UPD_DATA_ERROR;
+  }
+
+  JsonObject root = doc.as<JsonObject>();
+  JsonObject tpcObj;
+  if (root[nlConfig.nlBusCode].is<JsonObject>()) {
+    tpcObj = root[nlConfig.nlBusCode].as<JsonObject>();
+  } else {
+    for (JsonPair kv : root) {
+      if (kv.value().is<JsonObject>()) {
+        tpcObj = kv.value().as<JsonObject>();
+        break;
+      }
+    }
+  }
+
+  if (tpcObj.isNull()) {
+    strlcpy(jsonKeyBuffer.lastResultMessage, "OVAPI: TPC niet gevonden", sizeof(jsonKeyBuffer.lastResultMessage));
+    return UPD_DATA_ERROR;
+  }
+
+  if (tpcObj["Stop"]["TimingPointName"].is<const char*>()) {
+    String stopName = sanitizeDutchAscii(tpcObj["Stop"]["TimingPointName"].as<String>());
+    if (stopName.length() > 0) {
+      strlcpy(nlBusStopName, stopName.c_str(), sizeof(nlBusStopName));
+    }
+  }
+
+  std::vector<NlBusDeparture> departures;
+  JsonObject passes = tpcObj["Passes"].as<JsonObject>();
+  for (JsonPair kv : passes) {
+    JsonObject pass = kv.value().as<JsonObject>();
+    const char *stopType = pass["JourneyStopType"] | "";
+    if (strcmp(stopType, "LAST") == 0) continue;
+
+    String targetDT = pass["TargetDepartureTime"] | "";
+    if (targetDT.length() < 16) continue;
+
+    NlBusDeparture dep;
+    dep.targetIso = targetDT;
+    dep.targetTime = targetDT.substring(11, 16);
+
+    String expectedDT = pass["ExpectedDepartureTime"] | "";
+    String expectedHHMM = (expectedDT.length() >= 16) ? expectedDT.substring(11, 16) : "";
+    // Only fill etd when ExpectedDepartureTime differs from TargetDepartureTime
+    if (expectedHHMM.length() == 5 && expectedHHMM != dep.targetTime) {
+      dep.expectedTime = expectedHHMM;
+    } else {
+      dep.expectedTime = "";
+    }
+
+    dep.lineNumber = sanitizeDutchAscii(pass["LinePublicNumber"] | "");
+
+    const char *tripStatus = pass["TripStopStatus"] | "";
+    dep.isDriving = (strcasecmp(tripStatus, "DRIVING") == 0 || strcasecmp(tripStatus, "ARRIVED") == 0);
+
+    // Improve destination using LineName ("A - B"), cross-checked against DestinationName50
+    String dest = pass["DestinationName50"] | "";
+    String lineName = pass["LineName"] | "";
+    int lineDir = pass["LineDirection"].as<int>();
+    int firstDash = lineName.indexOf(" - ");
+    if (firstDash != -1) {
+      int lastDash = lineName.lastIndexOf(" - ");
+      String leftPart = lineName.substring(0, firstDash);
+      String rightPart = lineName.substring(lastDash + 3);
+      leftPart.trim();
+      rightPart.trim();
+
+      String destLower = dest;
+      String leftLower = leftPart;
+      String rightLower = rightPart;
+      destLower.toLowerCase();
+      leftLower.toLowerCase();
+      rightLower.toLowerCase();
+
+      bool matchesLeft = (leftLower.length() > 0 && destLower.indexOf(leftLower) != -1);
+      bool matchesRight = (rightLower.length() > 0 && destLower.indexOf(rightLower) != -1);
+
+      String parsedDest;
+      if (matchesLeft && !matchesRight) {
+        parsedDest = leftPart;
+      } else if (matchesRight && !matchesLeft) {
+        parsedDest = rightPart;
+      } else if (lineDir == 1) {
+        parsedDest = leftPart;
+      } else if (lineDir == 2) {
+        parsedDest = rightPart;
+      }
+      if (parsedDest.length() > 0) {
+        dest = parsedDest;
+      }
+    }
+    dep.destination = sanitizeDutchAscii(dest);
+    if (dep.destination.length() == 0) dep.destination = "Onbekend";
+
+    departures.push_back(dep);
+  }
+
+  // Sort chronologically by TargetDepartureTime
+  std::sort(departures.begin(), departures.end(), [](const NlBusDeparture &a, const NlBusDeparture &b) {
+    return a.targetIso < b.targetIso;
+  });
+
+  int maxItems = (departures.size() > 5) ? 5 : (int)departures.size();
+  if (maxItems > MAXBOARDSERVICES) maxItems = MAXBOARDSERVICES;
+  if (maxItems > MAXTUBEBUSREADSERVICES) maxItems = MAXTUBEBUSREADSERVICES;
+
+  xfrBusTubeStation.numServices = maxItems;
+  for (int i = 0; i < maxItems; ++i) {
+    memset(&xfrBusTubeStation.service[i], 0, sizeof(busTubeService));
+    strlcpy(xfrBusTubeStation.service[i].lineName, departures[i].lineNumber.c_str(), sizeof(xfrBusTubeStation.service[i].lineName));
+    strlcpy(xfrBusTubeStation.service[i].destinationName, departures[i].destination.c_str(), sizeof(xfrBusTubeStation.service[i].destinationName));
+    strlcpy(xfrBusTubeStation.service[i].scheduled, departures[i].targetTime.c_str(), sizeof(xfrBusTubeStation.service[i].scheduled));
+    strlcpy(xfrBusTubeStation.service[i].expected, departures[i].expectedTime.c_str(), sizeof(xfrBusTubeStation.service[i].expected));
+    xfrBusTubeStation.service[i].timeToStation = departures[i].isDriving ? 1 : 0;
+  }
+
+  if (xfrBusTubeStation.numServices != station.numServices ||
+      (nlBusStopName[0] != '\0' && strcmp(nlBusStopName, locationName) != 0)) {
+    nlBusBoardChanged = true;
+  } else if (xfrBusTubeStation.numServices > 0) {
+    if (strcmp(xfrBusTubeStation.service[0].destinationName, station.service[0].destination) != 0 ||
+        strcmp(xfrBusTubeStation.service[0].lineName, station.service[0].via) != 0 ||
+        strcmp(xfrBusTubeStation.service[0].scheduled, station.service[0].sTime) != 0 ||
+        strcmp(xfrBusTubeStation.service[0].expected, station.service[0].etd) != 0 ||
+        (xfrBusTubeStation.service[0].timeToStation != (station.service[0].atPlatform ? 1 : 0))) {
+      nlBusBoardChanged = true;
+    }
+  }
+
+  UBaseType_t uxHighWaterMark = uxTaskGetStackHighWaterMark(NULL);
+  snprintf(jsonKeyBuffer.lastResultMessage, sizeof(jsonKeyBuffer.lastResultMessage),
+           "OVAPI OK: %s N:%d T:%lums S:%u", nlBusBoardChanged ? "UP" : "NC", maxItems, (unsigned long)(millis() - perfTimer), (unsigned int)uxHighWaterMark);
+  return nlBusBoardChanged ? UPD_SUCCESS : UPD_NO_CHANGE;
+}
+
+void loadNlBusDepartures(rdStation *dstStation) {
+  if (nlBusStopName[0] != '\0') {
+    strlcpy(locationName, nlBusStopName, sizeof(locationName));
+  }
+  dstStation->boardChanged = nlBusBoardChanged;
+  dstStation->numServices = xfrBusTubeStation.numServices;
+  for (int i = 0; i < xfrBusTubeStation.numServices; ++i) {
+    memset(&dstStation->service[i], 0, sizeof(rdService));
+    strlcpy(dstStation->service[i].destination, xfrBusTubeStation.service[i].destinationName, sizeof(dstStation->service[i].destination));
+    strlcpy(dstStation->service[i].via, xfrBusTubeStation.service[i].lineName, sizeof(dstStation->service[i].via));
+    strlcpy(dstStation->service[i].sTime, xfrBusTubeStation.service[i].scheduled, sizeof(dstStation->service[i].sTime));
+    strlcpy(dstStation->service[i].etd, xfrBusTubeStation.service[i].expected, sizeof(dstStation->service[i].etd));
+    dstStation->service[i].atPlatform = (xfrBusTubeStation.service[i].timeToStation != 0);
+  }
+}
+
 void updateRailDepartures() {
-  if (useRDMclient) rdmRailData.loadDepartures(&station,&messages);
+  if (boardMode == MODE_NL_TRAIN) loadNlTrainDepartures(&station,&messages);
+  else if (useRDMclient) rdmRailData.loadDepartures(&station,&messages);
   else darwinRailData.loadDepartures(&station,&messages);
   lastDataLoadTime = millis();
   noDataLoaded = false;
@@ -2357,6 +3309,17 @@ void drawUndergroundBoard() {
  * Bus Departures Board
  *
  */
+// Draw a crisp 7x6 Wi-Fi / live signal icon indicating a bus is actively driving
+void drawLiveBusIcon(int x, int y) {
+  u8g2.drawHLine(x + 1, y, 5);
+  u8g2.drawPixel(x, y + 1);
+  u8g2.drawPixel(x + 6, y + 1);
+  u8g2.drawHLine(x + 2, y + 2, 3);
+  u8g2.drawPixel(x + 1, y + 3);
+  u8g2.drawPixel(x + 5, y + 3);
+  u8g2.drawPixel(x + 3, y + 5);
+}
+
 void drawBusService(int serviceId, int y, int destPos) {
   char clipDestination[MAXLOCATIONSIZE];
   char etd[16];
@@ -2368,14 +3331,20 @@ void drawBusService(int serviceId, int y, int destPos) {
     u8g2.drawStr(0,y-1,station.service[serviceId].via);
     int etdWidth = 25;
     if (isDigit(station.service[serviceId].etd[0])) {
-      sprintf(etd,"Exp %s",station.service[serviceId].etd);
-      etdWidth = 47;
+      sprintf(etd,(boardMode == MODE_NL_BUS) ? "Verw. %s" : "Exp %s",station.service[serviceId].etd);
+      etdWidth = getStringWidth(etd) + (etd[strlen(etd)-1]=='1'?1:0);
     } else strcpy(etd,station.service[serviceId].sTime);
     u8g2.drawStr(SCREEN_WIDTH - etdWidth,y-1,etd);
 
+    int rightUsed = etdWidth;
+    if (boardMode == MODE_NL_BUS && station.service[serviceId].atPlatform) {
+      drawLiveBusIcon(SCREEN_WIDTH - etdWidth - 10, y + 1);
+      rightUsed += 10;
+    }
+
     // work out if we need to clip the destination
     strcpy(clipDestination,station.service[serviceId].destination);
-    int spaceAvailable = SCREEN_WIDTH - destPos - etdWidth - 6;
+    int spaceAvailable = SCREEN_WIDTH - destPos - rightUsed - 6;
     if (getStringWidth(clipDestination) > spaceAvailable) {
       while (getStringWidth(clipDestination) > spaceAvailable - 17) {
         clipDestination[strlen(clipDestination)-1] = '\0';
@@ -2423,14 +3392,15 @@ void drawBusDeparturesBoard() {
       if (station.numServices>1) drawBusService(1,ULINE2,busDestX);
     } else {
       u8g2.setFont(NatRailSmall9);
-      centreText("There are no scheduled services at this stop.",ULINE1-1);
+      centreText((boardMode == MODE_NL_BUS) ? "Geen vertrekkende bussen gevonden." : "There are no scheduled services at this stop.",ULINE1-1);
     }
   }
   u8g2.sendBuffer();
 }
 
 void updateBusDepartures() {
-  busdata.loadDepartures(&station);
+  if (boardMode == MODE_NL_BUS) loadNlBusDepartures(&station);
+  else busdata.loadDepartures(&station);
   lastDataLoadTime = millis();
   noDataLoaded = false;
   dataLoadSuccess++;
@@ -2443,12 +3413,13 @@ void updateBusDepartures() {
     busDestX = (busDestX > svcWidth) ? busDestX : svcWidth;
   }
   busDestX+=5;
+  const char *busAttr = (boardMode == MODE_NL_BUS) ? ovapiAttribution : btAttribution;
   if (weatherEnabled && weatherMsg[0]) {
     strcpy(line2[0],weatherMsg);
-    strcpy(line2[1],btAttribution);
+    strcpy(line2[1],busAttr);
     messages.numMessages=2;
   } else{
-    strcpy(line2[0],btAttribution);
+    strcpy(line2[0],busAttr);
     messages.numMessages=1;
   }
 }
@@ -2697,6 +3668,17 @@ void handleInfo(AsyncWebServerRequest *request) {
 
     case MODE_BUS:
       message+=String(jsonKeyBuffer.lastResultMessage);
+      break;
+
+    case MODE_NL_TRAIN:
+      message+="NS API: " + String(jsonKeyBuffer.lastResultMessage);
+      break;
+
+    case MODE_NL_BUS:
+      message+="OVAPI: " + String(jsonKeyBuffer.lastResultMessage);
+      break;
+
+    default:
       break;
   }
   message+="\nUpdate result code: ";
@@ -2988,6 +3970,92 @@ void handleStationPicker(AsyncWebServerRequest *request)
   request->send(response);
 }
 
+// Call the NS Stations API v2 for Dutch station autocomplete (called from index.htm)
+void handleNsStations(AsyncWebServerRequest *request) {
+  if (!request->hasParam("q")) {
+    sendResponse(400, "Missing Query", request);
+    return;
+  }
+
+  String query = request->getParam("q")->value();
+  query.trim();
+  if (query.length() < 2) {
+    request->send(200, contentTypeJson, "[]");
+    return;
+  }
+
+  String apiKey = nlConfig.nsApiKey;
+  if (request->hasHeader("X-NS-Api-Key")) {
+    String hdrKey = request->header("X-NS-Api-Key");
+    hdrKey.trim();
+    if (hdrKey.length() > 0) apiKey = hdrKey;
+  }
+  if (apiKey.length() == 0) {
+    sendResponse(401, "Missing NS API Key", request);
+    return;
+  }
+
+  String url = "https://gateway.apiportal.ns.nl/reisinformatie-api/api/v2/stations?q=" + urlEncode(query) + "&limit=10&countryCodes=NL";
+
+  WiFiClientSecure client;
+  client.setInsecure();
+  HTTPClient http;
+  http.useHTTP10(true);
+  http.setTimeout(5000);
+
+  if (!http.begin(client, url)) {
+    sendResponse(502, "NS Connect Error", request);
+    return;
+  }
+
+  http.addHeader("Ocp-Apim-Subscription-Key", apiKey);
+  http.addHeader("Accept", "application/json");
+  http.addHeader("Accept-Encoding", "identity");
+
+  int httpCode = http.GET();
+  if (httpCode != HTTP_CODE_OK) {
+    http.end();
+    sendResponse((httpCode == 401 || httpCode == 403) ? 401 : 503, "NS API Error " + String(httpCode), request);
+    return;
+  }
+
+  JsonDocument filter;
+  filter["payload"][0]["code"] = true;
+  filter["payload"][0]["UICCode"] = true;
+  filter["payload"][0]["namen"]["lang"] = true;
+  filter["payload"][0]["lat"] = true;
+  filter["payload"][0]["lng"] = true;
+
+  JsonDocument doc;
+  DeserializationError err = deserializeJson(doc, http.getStream(), DeserializationOption::Filter(filter));
+  http.end();
+
+  if (err) {
+    sendResponse(500, "JSON Parse Error", request);
+    return;
+  }
+
+  JsonDocument outDoc;
+  JsonArray outArr = outDoc.to<JsonArray>();
+  JsonArray stations = doc["payload"].as<JsonArray>();
+  for (JsonObject st : stations) {
+    const char *longName = st["namen"]["lang"] | "";
+    const char *uic = st["UICCode"] | "";
+    const char *code = st["code"] | "";
+    if (longName[0] == '\0') continue;
+    JsonObject item = outArr.add<JsonObject>();
+    item["name"] = longName;
+    item["code"] = code;
+    item["uic"] = uic;
+    if (st["lat"].is<float>()) item["lat"] = st["lat"].as<float>();
+    if (st["lng"].is<float>()) item["lon"] = st["lng"].as<float>();
+  }
+
+  String outJson;
+  serializeJson(outDoc, outJson);
+  request->send(200, contentTypeJson, outJson);
+}
+
 /*
  * Setup / Loop functions
 */
@@ -3222,15 +4290,15 @@ void departureBoardLoop() {
       u8g2.updateDisplayArea(0,1,32,3);
       if (station.calling[0] && !noScrolling) {
         for (int i=0;i<numMessages;i++) {
-          if (strncmp("Calling",line2[i],7)==0) {
+          if (strncmp("Calling",line2[i],7)==0 || strncmp("Via: ",line2[i],5)==0) {
             // refresh the calling at times
-            sprintf(line2[i],"Calling at: %s",station.calling);
+            sprintf(line2[i],(boardMode == MODE_NL_TRAIN) ? "Via: %s" : "Calling at: %s",station.calling);
             break;
           }
         }
       }
     }
-    if (noScrolling && station.numServices>1) {
+    if (line2ShowsNextTrain && station.numServices>1) {
       drawServiceLine(1,LINE2);
     }
   }
@@ -3263,10 +4331,10 @@ void departureBoardLoop() {
     }
   }
 
-  if (audioInitialised && enableAudioAnnouncements && station.numServices && strcmp(station.service[0].serviceId,currentServiceId) && (millis()-lastAnnouncement >= limitTalk || !lastAnnouncement)) {
+  if (boardMode == MODE_RAIL && audioInitialised && enableAudioAnnouncements && station.numServices && strcmp(station.service[0].serviceId,currentServiceId) && (millis()-lastAnnouncement >= limitTalk || !lastAnnouncement)) {
     strlcpy(currentServiceId,station.service[0].serviceId,sizeof(currentServiceId));
     playPrimaryService();
-  } else if (audioInitialised && enableAudioAnnouncements && !audioMuted && enableSecAnnouncments && (millis()-lastAnnouncement >= limitTalk || !lastAnnouncement) && millis()-lastSecAnnouncement >= limitTalk) {
+  } else if (boardMode == MODE_RAIL && audioInitialised && enableAudioAnnouncements && !audioMuted && enableSecAnnouncments && (millis()-lastAnnouncement >= limitTalk || !lastAnnouncement) && millis()-lastSecAnnouncement >= limitTalk) {
     // Play a security announcement every 4 to 10 mins
     if (millis()-lastSecAnnouncement > random(240000,600000)) {
       lastSecAnnouncement = millis();
@@ -3289,7 +4357,7 @@ void departureBoardLoop() {
     scrollStopsYpos=10;
     scrollStopsLength = getStringWidth(line2[currentMessage]);
     isScrollingStops=true;
-    if (strncmp("Calling",line2[currentMessage],7)==0) isShowingCalling=true; else isShowingCalling=false;
+    if (strncmp("Calling",line2[currentMessage],7)==0 || strncmp("Via: ",line2[currentMessage],5)==0) isShowingCalling=true; else isShowingCalling=false;
   }
 
   // Check if there's a via destination
@@ -3304,16 +4372,16 @@ void departureBoardLoop() {
 
   if (millis()>serviceTimer && !isScrollingService && !isSleeping && !noServiceClockIsActive && !noDataLoaded && lastUpdateResult!=UPD_UNAUTHORISED) {
     // Need to change to the next service if there is one
-    if ((station.numServices <= 1 || (station.numServices==2 && noScrolling)) && !weatherMsg[0]) {
+    if ((station.numServices <= 1 || (station.numServices==2 && line2ShowsNextTrain)) && !weatherMsg[0]) {
       // There's no other services and no weather so just so static attribution.
-      drawServiceLine(1+((station.numServices==2 && noScrolling)?1:0),LINE3);
+      drawServiceLine(1+((station.numServices==2 && line2ShowsNextTrain)?1:0),LINE3);
       serviceTimer = millis() + 30000;
       isScrollingService = false;
     } else {
       prevService = line3Service;
       line3Service++;
       if (station.numServices) {
-        if ((line3Service>station.numServices && !weatherMsg[0]) || (line3Service>station.numServices+1 && weatherMsg[0])) line3Service=(noScrolling && station.numServices>1) ? 2:1;  // First 'other' service
+        if ((line3Service>station.numServices && !weatherMsg[0]) || (line3Service>station.numServices+1 && weatherMsg[0])) line3Service=(line2ShowsNextTrain && station.numServices>1) ? 2:1;  // First 'other' service
       } else {
         if (weatherMsg[0] && line3Service>1) line3Service=0;
       }
@@ -3329,13 +4397,13 @@ void departureBoardLoop() {
       // we're scrolling up the message initially
       // if the previous message didn't scroll then we need to scroll it up off the screen
       if (prevScrollStopsLength && prevScrollStopsLength<msgWidth) {
-        if (strncmp("Calling",line2[prevMessage],7)) {
+        if (strncmp("Calling",line2[prevMessage],7) && strncmp("Via: ",line2[prevMessage],5)) {
           centreText(line2[prevMessage],scrollStopsYpos+msgLine-12,msgMargin,msgWidth);
         } else {
           u8g2.drawStr(msgMargin,scrollStopsYpos+msgLine-12,line2[prevMessage]); // Handle very short calling at lists
         }
       }
-      if (scrollStopsLength<msgWidth && strncmp("Calling",line2[currentMessage],7)) {
+      if (scrollStopsLength<msgWidth && strncmp("Calling",line2[currentMessage],7) && strncmp("Via: ",line2[currentMessage],5)) {
         centreText(line2[currentMessage],scrollStopsYpos+msgLine-2,msgMargin,msgWidth); // Centre text if it fits
       } else {
         u8g2.drawStr(msgMargin,scrollStopsYpos+msgLine-2,line2[currentMessage]);
@@ -3347,7 +4415,7 @@ void departureBoardLoop() {
       }
     } else {
       // we're scrolling left
-      if (scrollStopsLength<msgWidth && strncmp("Calling",line2[currentMessage],7)) {
+      if (scrollStopsLength<msgWidth && strncmp("Calling",line2[currentMessage],7) && strncmp("Via: ",line2[currentMessage],5)) {
         centreText(line2[currentMessage],msgLine-1,msgMargin,msgWidth); // Centre text if it fits
       } else {
         u8g2.drawStr(scrollStopsXpos,msgLine-1,line2[currentMessage]);
@@ -3600,7 +4668,7 @@ void busDeparturesLoop() {
     } else {
       u8g2.setFont(NatRailSmall9);
       blankArea(0,ULINE1,256,ULINE3-ULINE1);
-      centreText("There are no scheduled services at this stop.",ULINE1-1);
+      centreText((boardMode == MODE_NL_BUS) ? "Geen vertrekkende bussen gevonden." : "There are no scheduled services at this stop.",ULINE1-1);
     }
     fullRefresh = true;
   }
@@ -3687,7 +4755,7 @@ void busDeparturesLoop() {
     // we're scrolling the primary service(s) into view
     u8g2.setClipWindow(0,ULINE1,256,ULINE1+10);
     if (station.numServices) drawBusService(0,scrollPrimaryYpos+ULINE1-1,busDestX);
-    else centreText("There are no scheduled services at this stop.",scrollPrimaryYpos+ULINE1-1);
+    else centreText((boardMode == MODE_NL_BUS) ? "Geen vertrekkende bussen gevonden." : "There are no scheduled services at this stop.",scrollPrimaryYpos+ULINE1-1);
     if (station.numServices>1) {
       u8g2.setClipWindow(0,ULINE2,256,ULINE2+10);
       drawBusService(1,scrollPrimaryYpos+ULINE2-1,busDestX);
@@ -3698,7 +4766,7 @@ void busDeparturesLoop() {
     } else if (station.numServices<3 && messages.numMessages==1) {
       // scroll up the attribution once...
       u8g2.setClipWindow(0,ULINE3,256,ULINE3+10);
-      centreText(btAttribution,scrollPrimaryYpos+ULINE3-1);
+      centreText((boardMode == MODE_NL_BUS) ? ovapiAttribution : btAttribution,scrollPrimaryYpos+ULINE3-1);
     }
     u8g2.setMaxClipWindow();
     scrollPrimaryYpos--;
@@ -3819,6 +4887,16 @@ void fetchDeparturesTask(void *pvParameters) {
           case MODE_BUS:
             lastUpdateResult = busdata.fetchDepartures(&station,locationCode,locationCleanFilter);
             nextDataUpdate = millis() + BUSDATAUPDATEINTERVAL;
+            break;
+          case MODE_NL_TRAIN:
+            lastUpdateResult = fetchNlTrainDepartures();
+            nextDataUpdate = millis() + NLTRAINDATAUPDATEINTERVAL;
+            break;
+          case MODE_NL_BUS:
+            lastUpdateResult = fetchNlBusDepartures();
+            nextDataUpdate = millis() + NLBUSDATAUPDATEINTERVAL;
+            break;
+          default:
             break;
         }
         fetchComplete = true;
@@ -3979,6 +5057,7 @@ void setup(void) {
   server.on("/del", HTTP_GET, [](AsyncWebServerRequest *request){handleDelete(request);});
   server.on("/reboot", HTTP_GET, [](AsyncWebServerRequest *request){handleReboot(request);});
   server.on("/stationpicker", HTTP_GET, [](AsyncWebServerRequest *request){handleStationPicker(request);});
+  server.on("/nsstations", HTTP_GET, [](AsyncWebServerRequest *request){handleNsStations(request);});
   server.on("/firmware", HTTP_GET, [](AsyncWebServerRequest *request){handleFirmwareInfo(request);});
   server.on("/brightness", HTTP_GET, [](AsyncWebServerRequest *request){handleBrightness(request);});
   server.on("/ota", HTTP_GET, [](AsyncWebServerRequest *request){handleOtaUpdate(request);});
@@ -3998,7 +5077,7 @@ void setup(void) {
       delete body; // Clean up memory
       request->_tempObject = nullptr;
 
-      if ((!railIsSet && !tubeIsSet && !busIsSet) || (!nrToken[0] && rdmDeparturesApiKey=="" && boardMode==MODE_RAIL) || request->hasParam("reboot")) {
+      if ((!railIsSet && !tubeIsSet && !busIsSet && !nlTrainIsSet && !nlBusIsSet) || (!nrToken[0] && rdmDeparturesApiKey=="" && boardMode==MODE_RAIL) || request->hasParam("reboot")) {
         // First time setup or base config change, we need a full reboot
         sendResponse(200,"Configuration saved. The Departures Board will now restart.",request);
         restartTimer.once(1, []() { ESP.restart(); });
@@ -4054,7 +5133,7 @@ void setup(void) {
         // Load/Update the API Keys in memory
         loadApiKeys();
         // If all location codes are blank we're in the setup process. If not, the keys have been changed so just reboot.
-        if (!railIsSet && !tubeIsSet && !busIsSet) {
+        if (!railIsSet && !tubeIsSet && !busIsSet && !nlTrainIsSet && !nlBusIsSet) {
           sendResponse(200,msg,request);
           writeDefaultConfig();
           showSetupCrsHelpScreen();
@@ -4184,7 +5263,7 @@ void setup(void) {
   checkPostWebUpgrade();
 
   // First time configuration?
-  if ((!railIsSet && !tubeIsSet && !busIsSet) || (!nrToken[0] && rdmDeparturesApiKey=="" && boardMode==MODE_RAIL)) {
+  if ((!railIsSet && !tubeIsSet && !busIsSet && !nlTrainIsSet && !nlBusIsSet) || (!nrToken[0] && rdmDeparturesApiKey=="" && boardMode==MODE_RAIL)) {
     if (!apiKeys) showSetupKeysHelpScreen();
     else showSetupCrsHelpScreen();
     // First time setup mode will exit with a reboot, so just loop here forever
@@ -4242,7 +5321,7 @@ void setup(void) {
   station.numServices=0;
   currentServiceId[0] = '\0';
 
-  if (rssEnabled && boardMode!=MODE_BUS) {
+  if (rssEnabled && boardMode!=MODE_BUS && boardMode!=MODE_NL_BUS) {
     progressBar("Loading RSS headlines feed",60);
     updateRssFeed();
   }
@@ -4283,6 +5362,12 @@ void setup(void) {
       progressBar("Initialising BusTimes interface",70);
       // Create a cleaned filter
       busdata.cleanFilter(locationFilter,locationCleanFilter,sizeof(locationFilter));
+      startupProgressPercent=70;
+  } else if (boardMode == MODE_NL_TRAIN) {
+      progressBar("Initialiseren NS API",70);
+      startupProgressPercent=70;
+  } else if (boardMode == MODE_NL_BUS) {
+      progressBar("Initialiseren OVAPI",70);
       startupProgressPercent=70;
   }
 
@@ -4367,6 +5452,7 @@ void loop(void) {
 
   switch (boardMode) {
     case MODE_RAIL:
+    case MODE_NL_TRAIN:
       departureBoardLoop();
       break;
 
@@ -4375,13 +5461,17 @@ void loop(void) {
       break;
 
     case MODE_BUS:
+    case MODE_NL_BUS:
       busDeparturesLoop();
+      break;
+
+    default:
       break;
   }
 
   if (manualUpdateCheck && !fetchInProgress) doManualOtaCheck();
 
-  if (rssEnabled && boardMode != MODE_BUS && millis() > nextRssUpdate && !fetchInProgress && !isSleeping && wifiConnected) {
+  if (rssEnabled && boardMode != MODE_BUS && boardMode != MODE_NL_BUS && millis() > nextRssUpdate && !fetchInProgress && !isSleeping && wifiConnected) {
     // Start an RSS Update on Core 0
     fetchMode = FETCH_RSS;
     fetchInProgress = true;

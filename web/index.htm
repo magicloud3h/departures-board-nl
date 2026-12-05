@@ -52,6 +52,8 @@
           <div id="nrT" style="display:none">Rail Departures Board</div>
           <div id="tflT" style="display:none">Tube Arrivals Board</div>
           <div id="busT" style="display:none">Bus Departures Board</div>
+          <div id="nlTrainT" style="display:none">NS Departures Board</div>
+          <div id="nlBusT" style="display:none">OVAPI Departures Board</div>
           <div class="dropdown" style="position:absolute;top:5px;right:0;">
             <button class="btn dropdown-toggle" type="button" id="menuButton" data-bs-toggle="dropdown" aria-expanded="false">&#9776;</button>
             <ul class="dropdown-menu dropdown-menu-end" aria-labelledby="menuButton">
@@ -75,6 +77,10 @@
             <label class="btn btn-outline-secondary d-flex align-items-center justify-content-center" for="modeTube"><img src="/itube.webp" class="me-2" alt=""> Tube</label>
             <input type="radio" class="btn-check" name="boardmode" id="modeBus" value="2" autocomplete="off">
             <label class="btn btn-outline-secondary d-flex align-items-center justify-content-center" for="modeBus"><img src="/ibus.webp" class="me-2" alt=""> Bus</label>
+            <input type="radio" class="btn-check" name="boardmode" id="modeNLTrain" value="3" autocomplete="off">
+            <label class="btn btn-outline-secondary d-flex align-items-center justify-content-center" for="modeNLTrain">NL Trein</label>
+            <input type="radio" class="btn-check" name="boardmode" id="modeNLBus" value="4" autocomplete="off">
+            <label class="btn btn-outline-secondary d-flex align-items-center justify-content-center" for="modeNLBus">NL Bus</label>
           </div>
         </div>
 
@@ -184,6 +190,23 @@
                 href="https://github.com/gadec-uk/departures-board/#bus-stop-atco-codes" target="_blank">here</a> for
               full instructions.</div>
           </div>
+        </div>
+
+        <!-- NL TREIN CONFIGURATIE -->
+        <div class="mb-3" id="nlTrainBox" style="display:none">
+          <label class="form-label" for="nsApiKey">NS API Key</label>
+          <input id="nsApiKey" type="password" placeholder="Jouw geheime Ocp-Apim sleutel" class="form-control">
+          <label class="form-label mt-2" for="searchNameNL">NS Station zoeken</label>
+          <input id="searchNameNL" type="text" placeholder="Typ de stationsnaam (bijv. Zwolle)" class="form-control typeahead" autocomplete="off">
+          <div class="form-text" id="nlTrainSearchStatus">Vul eerst je NS API key in om op stationsnaam te zoeken.</div>
+          <label class="form-label mt-2" for="nlTrainCode">NS Station- of UIC-code</label>
+          <input id="nlTrainCode" type="text" placeholder="Wordt automatisch ingevuld (of typ bijv. 8400319 / ZL)" class="form-control">
+        </div>
+
+        <!-- NL BUS CONFIGURATIE -->
+        <div class="mb-3" id="nlBusBox" style="display:none">
+          <label class="form-label" for="nlBusCode">OVAPI Halte TPC Code</label>
+          <input id="nlBusCode" type="text" placeholder="Bijv. 47155007 voor Hattem Noord" class="form-control">
         </div>
 
         <div class="mb-3" id="scheduleActionButtons" style="padding-top:15px;">
@@ -916,7 +939,17 @@
       busIdOK: false,
       busFilter: "",
       busFilterOK: true,
-      boardMode: 0, //0=Rail, 1=Tube, 2=Bus
+      
+      // -- NL TOEVOEGINGEN --
+      nlTrainCode: "",
+      nlTrainName: "",
+      nlTrainLat: 0,
+      nlTrainLon: 0,
+      nlStationSelected: false,
+      nsApiKey: "",
+      nlBusCode: "",
+      
+      boardMode: 0, //0=Rail, 1=Tube, 2=Bus, 3=NL_Train, 4=NL_Bus
       appKey: "",
       callingStationSelected: false,
       callingStation: "",
@@ -989,7 +1022,16 @@
       maxRailServices: document.getElementById('maxRailServices'),
       longPressAction: document.getElementById('longPressAction'),
       limitTalk: document.getElementById('limitTalk'),
-      boardImage: document.getElementById('boardImage')
+      boardImage: document.getElementById('boardImage'),
+
+      // -- NL TOEVOEGINGEN --
+      searchNameNL: document.getElementById("searchNameNL"),
+      nlTrainSearchStatus: document.getElementById("nlTrainSearchStatus"),
+      nlTrainCode: document.getElementById("nlTrainCode"),
+      nsApiKey: document.getElementById("nsApiKey"),
+      nlBusCode: document.getElementById("nlBusCode"),
+      modeNLTrain: document.getElementById("modeNLTrain"),
+      modeNLBus: document.getElementById("modeNLBus")
     };
 
     document.getElementById('formsettings').addEventListener('keydown', function(e) { if (e.key === 'Enter') e.preventDefault(); });
@@ -1338,6 +1380,46 @@
       };
     };
 
+    const substringMatcherNL = () => {
+      return (q, cb) => {
+        const query = q.trim();
+        const apiKey = elements.nsApiKey.value.trim();
+        if (!apiKey.length) {
+          elements.nlTrainSearchStatus.textContent = "Vul eerst je NS API key in om op stationsnaam te zoeken.";
+          cb([]);
+          return;
+        }
+        if (query.length >= 2) {
+          elements.nlTrainSearchStatus.textContent = "Zoeken naar NS stations...";
+          $.ajax({
+            url: '/nsstations?q=' + encodeURIComponent(query),
+            method: 'GET',
+            headers: { 'X-NS-Api-Key': apiKey },
+            success: function (data) {
+              if (Array.isArray(data) && data.length > 0) {
+                elements.nlTrainSearchStatus.textContent = "Kies een station uit de lijst.";
+                cb(data);
+              } else {
+                elements.nlTrainSearchStatus.textContent = "Geen NS stations gevonden.";
+                cb([]);
+              }
+            },
+            error: function (xhr, status, error) {
+              if (xhr.status === 401) {
+                elements.nlTrainSearchStatus.textContent = "NS API key ongeldig of niet geautoriseerd.";
+              } else {
+                elements.nlTrainSearchStatus.textContent = "Kan NS stations niet ophalen.";
+              }
+              console.error(`NS Station fetch failed: ${status} - ${error}`);
+              cb([]);
+            }
+          });
+        } else {
+          cb([]);
+        }
+      };
+    };
+
     $(function () {
       $('[data-bs-toggle="tooltip"]').tooltip();
     });
@@ -1381,6 +1463,24 @@
       }
     });
 
+    $(elements.searchNameNL).typeahead({
+      name: 'nlStations',
+      source: substringMatcherNL(),
+      minLength: 2,
+      delay: 350,
+      matcher: function () { return true; },
+      displayText: function (item) {
+        return item.code ? (item.name + " (" + item.code + ")") : item.name;
+      },
+      updater: function (item) {
+        handleNlStationSelected(item);
+        return item.name;
+      },
+      highlighter: function (item) {
+        return '<img src="irail.webp" style="margin-right:6px">' + item;
+      }
+    });
+
     elements.form.addEventListener("submit", async function (e) {
       e.preventDefault();
       if (!appState.busFilterOK) await bsAlert(busFilterError);
@@ -1397,6 +1497,25 @@
     elements.platformFilter.addEventListener("blur", validatePlatformFilter);
     elements.searchNameTfL.addEventListener("focus", () => elements.searchNameTfL.select());
     elements.searchNameTfL.addEventListener("blur", () => setTimeout(handleTfLStationLostFocus, 500));
+    
+    // -- NL TOEVOEGINGEN: Zorg dat de SAVE knop update als we in de NL velden typen
+    elements.searchNameNL.addEventListener("focus", () => elements.searchNameNL.select());
+    elements.searchNameNL.addEventListener("blur", () => setTimeout(handleNlStationLostFocus, 500));
+    elements.nlTrainCode.addEventListener("input", () => {
+      appState.nlTrainCode = elements.nlTrainCode.value.trim();
+      appState.nlTrainName = "";
+      appState.nlTrainLat = 0;
+      appState.nlTrainLon = 0;
+      elements.searchNameNL.value = "";
+      updateNlTrainStatus();
+      applyBoardMode();
+    });
+    elements.nsApiKey.addEventListener("input", () => {
+      updateNlTrainStatus();
+      applyBoardMode();
+    });
+    elements.nlBusCode.addEventListener("input", applyBoardMode);
+
     elements.tubeLineFilter.addEventListener("change", (e) => {
       appState.tubeLineId = e.target.value;
       if (appState.tubeLineId === "all") {
@@ -1717,6 +1836,10 @@
       const rail = (mode === 0 && (appState.validNatRailToken || appState.validRdgRailToken));
       const tube = (mode === 1);
       const bus = (mode === 2);
+      
+      // -- NL TOEVOEGINGEN --
+      const nltrain = (mode === 3);
+      const nlbus = (mode === 4);
 
       show("nrT", rail);
       show("nrSearchBox", rail);
@@ -1724,15 +1847,15 @@
       show("nrAtt", rail && appState.dataSource == 0);
       show("rdgAtt", rail && appState.dataSource == 1);
       show("optBuses", rail);
-      show("optShowServiceMsgs", rail || tube);
+      show("optShowServiceMsgs", rail || tube || nltrain || nlbus); // Ook handig voor NL storingen
       show("optRailOnlySection", rail);
       show("optShowLastSeen", rail && (appState.dataSource == 0 || appState.validRdgServiceToken));
-      show("optShowFullMsgs", rail || tube);
+      show("optShowFullMsgs", rail || tube || nltrain || nlbus);
       show("optShowClockNoServices", rail);
       show("optMaxRailServices", rail);
       show("optFastRefresh", rail);
-      show("optNoScroll", rail || tube);
-      show("optRssFeed", rail || tube);
+      show("optNoScroll", rail || tube || nltrain || nlbus);
+      show("optRssFeed", rail || tube || nltrain || nlbus);
       show("optDataSource", rail);
       show("optNrTimeOffset", rail);
       show("nrInvalidToken", mode === 0 && !appState.validNatRailToken && !appState.validRdgRailToken);
@@ -1746,6 +1869,13 @@
       show("busT", bus);
       show("busAtcoBox", bus);
       show("btAtt", bus);
+      
+      // -- NL TOEVOEGINGEN --
+      show("nlTrainT", nltrain);
+      show("nlBusT", nlbus);
+      show("nlTrainBox", nltrain);
+      show("nlBusBox", nlbus);
+
       if (bus) {
         renderAtcoHistory();
         const iframe = document.querySelector('#bustimesMap');
@@ -1758,7 +1888,9 @@
       if (
         (rail && appState.stationName) ||
         (tube && appState.tubeName) ||
-        (bus && appState.busIdOK)
+        (bus && appState.busIdOK) ||
+        (nltrain && elements.nlTrainCode.value.trim().length > 0) ||
+        (nlbus && elements.nlBusCode.value.trim().length > 0)
       ) {
         enableSave(true);
       } else {
@@ -1771,6 +1903,10 @@
       document.getElementById("modeRail").checked = (mode === 0);
       document.getElementById("modeTube").checked = (mode === 1);
       document.getElementById("modeBus").checked = (mode === 2);
+      
+      // -- NL TOEVOEGINGEN --
+      if(elements.modeNLTrain) elements.modeNLTrain.checked = (mode === 3);
+      if(elements.modeNLBus) elements.modeNLBus.checked = (mode === 4);
     }
 
     function validateAtcoFormat() {
@@ -1815,13 +1951,22 @@
             config.lon = appState.tubeLon;
             config.filter = [appState.tubeLineId !== "all" ? `Line: ${appState.tubeLineId}` : "",
                               appState.tubeDirection ? `Dir: ${appState.tubeDirection}` : ""].filter(Boolean).join(", ");
-        } else { // Bus
+        } else if (appState.boardMode === 2) { // Bus
             config.name = appState.busName;
             config.busId = appState.busId;
             config.lat = appState.busLat;
             config.lon = appState.busLon;
             config.busFilter = appState.busFilter;
             config.filter = appState.busFilter ? `Services: ${appState.busFilter}` : "";
+        } else if (appState.boardMode === 3) { // NL Train
+            config.nlTrainCode = elements.nlTrainCode.value.trim();
+            config.nsApiKey = elements.nsApiKey.value.trim();
+            config.name = appState.nlTrainName || ("NS " + config.nlTrainCode);
+            config.lat = appState.nlTrainLat;
+            config.lon = appState.nlTrainLon;
+        } else if (appState.boardMode === 4) { // NL Bus
+            config.nlBusCode = elements.nlBusCode.value.trim();
+            config.name = "Halte " + config.nlBusCode;
         }
         return config;
     }
@@ -1831,9 +1976,9 @@
         appState.scheduler.sort((a, b) => a.time.localeCompare(b.time));
 
         const getIcon = (mode) => {
-            if (mode === 0) return '<img src="/irail.webp" style="height:13px; margin-right:6px; vertical-align:middle;">';
+            if (mode === 0 || mode === 3) return '<img src="/irail.webp" style="height:13px; margin-right:6px; vertical-align:middle;">';
             if (mode === 1) return '<img src="/itube.webp" style="height:13px; margin-right:6px; vertical-align:middle;">';
-            if (mode === 2) return '<img src="/ibus.webp" style="height:13px; margin-right:6px; vertical-align:middle;">';
+            if (mode === 2 || mode === 4) return '<img src="/ibus.webp" style="height:13px; margin-right:6px; vertical-align:middle;">';
             return '';
         };
 
@@ -1919,6 +2064,20 @@
       appState.busLon = s.busLon ?? 0;
       appState.busIdOK = appState.busId.length > 0 && appState.busName.length > 0;
       appState.busFilter = s.busFilter || "";
+      
+      // -- NL TOEVOEGINGEN INLADEN UIT CONFIG --
+      appState.nlTrainCode = s.nlTrainCode || "";
+      appState.nlTrainName = s.nlTrainName || "";
+      appState.nlTrainLat = s.nlTrainLat ?? 0;
+      appState.nlTrainLon = s.nlTrainLon ?? 0;
+      appState.nsApiKey = s.nsApiKey || "";
+      appState.nlBusCode = s.nlBusCode || "";
+      elements.nlTrainCode.value = appState.nlTrainCode;
+      elements.searchNameNL.value = appState.nlTrainName;
+      elements.nsApiKey.value = appState.nsApiKey;
+      elements.nlBusCode.value = appState.nlBusCode;
+      updateNlTrainStatus();
+
       appState.boardMode = s.mode ?? (s.tube != undefined ? (s.tube ? 1 : 0) : 0);
       delete s.tube;
       elements.dataSource.value = s.dataSource ?? (appState.validRdgRailToken ? 1 : 0);
@@ -2130,6 +2289,37 @@
       }
     }
 
+    function updateNlTrainStatus() {
+      const apiKey = elements.nsApiKey.value.trim();
+      const code = elements.nlTrainCode.value.trim();
+      if (appState.nlTrainName && code) {
+        elements.nlTrainSearchStatus.innerHTML = "Geselecteerd: <b>" + appState.nlTrainName + "</b> (" + code + ")";
+      } else if (!apiKey.length) {
+        elements.nlTrainSearchStatus.textContent = "Vul eerst je NS API key in om op stationsnaam te zoeken.";
+      } else {
+        elements.nlTrainSearchStatus.textContent = "Typ minimaal 2 letters van de stationsnaam om te zoeken.";
+      }
+    }
+
+    function handleNlStationSelected(item) {
+      appState.nlStationSelected = true;
+      appState.nlTrainName = item.name || "";
+      appState.nlTrainCode = item.uic || item.code || "";
+      appState.nlTrainLat = item.lat ?? 0;
+      appState.nlTrainLon = item.lon ?? 0;
+      elements.nlTrainCode.value = appState.nlTrainCode;
+      updateNlTrainStatus();
+      applyBoardMode();
+    }
+
+    function handleNlStationLostFocus() {
+      if (!appState.nlStationSelected) {
+        elements.searchNameNL.value = appState.nlTrainName;
+      } else {
+        appState.nlStationSelected = false;
+      }
+    }
+
     function handleClearFilter() {
       appState.callingCrs = "";
       appState.callingStation = "";
@@ -2153,6 +2343,16 @@
     async function handleSave() {
       const s = appState.jsonSettings;
       let needRestart = (((s.hostname || "") != elements.customHost.value.trim()) || (s.enableAudio != isChecked("enableAudio")));
+      
+      // -- NL TOEVOEGINGEN OPSLAAN --
+      s.mode = appState.boardMode;
+      s.nlTrainCode = elements.nlTrainCode.value.trim();
+      s.nlTrainName = appState.nlTrainName;
+      s.nlTrainLat = appState.nlTrainLat;
+      s.nlTrainLon = appState.nlTrainLon;
+      s.nsApiKey = elements.nsApiKey.value.trim();
+      s.nlBusCode = elements.nlBusCode.value.trim();
+      
       s.station = appState.stationName;
       s.crs = appState.stationCRS;
       s.lat = appState.stationLatitude;
@@ -2166,7 +2366,7 @@
       s.direction = appState.tubeDirection;
       s.tubeLat = appState.tubeLat;
       s.tubeLon = appState.tubeLon;
-      s.mode = appState.boardMode;
+      
       s.brightness = parseInt(elements.brightness.value);
       s.brightnessNight = parseInt(elements.brightnessNight.value);
       s.dayTime = elements.dayTime.value;
