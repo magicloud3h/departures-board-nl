@@ -2932,9 +2932,11 @@ struct NlBusDeparture {
   String lineNumber;
   String destination;
   String targetIso;
+  String sortIso;
   String targetTime;
   String expectedTime;
   bool isDriving = false;
+  bool isCancelled = false;
 };
 
 // Mode 4: OVAPI Bussen
@@ -3029,26 +3031,30 @@ int fetchNlBusDepartures() {
     const char *stopType = pass["JourneyStopType"] | "";
     if (strcmp(stopType, "LAST") == 0) continue;
 
+    const char *tripStatus = pass["TripStopStatus"] | "";
+    if (strcasecmp(tripStatus, "PASSED") == 0) continue;
+
     String targetDT = pass["TargetDepartureTime"] | "";
-    if (targetDT.length() < 16) continue;
+    String expectedDT = pass["ExpectedDepartureTime"] | "";
+    if (targetDT.length() < 16 && expectedDT.length() < 16) continue;
 
     NlBusDeparture dep;
-    dep.targetIso = targetDT;
-    dep.targetTime = targetDT.substring(11, 16);
+    dep.isCancelled = (strcasecmp(tripStatus, "CANCEL") == 0);
+    dep.isDriving = !dep.isCancelled && (strcasecmp(tripStatus, "DRIVING") == 0 || strcasecmp(tripStatus, "ARRIVED") == 0);
 
-    String expectedDT = pass["ExpectedDepartureTime"] | "";
+    dep.targetIso = (targetDT.length() >= 16) ? targetDT : expectedDT;
+    dep.sortIso = (expectedDT.length() >= 16) ? expectedDT : dep.targetIso;
+    dep.targetTime = dep.targetIso.substring(11, 16);
+
     String expectedHHMM = (expectedDT.length() >= 16) ? expectedDT.substring(11, 16) : "";
     // Only fill etd when ExpectedDepartureTime differs from TargetDepartureTime
-    if (expectedHHMM.length() == 5 && expectedHHMM != dep.targetTime) {
+    if (!dep.isCancelled && expectedHHMM.length() == 5 && expectedHHMM != dep.targetTime) {
       dep.expectedTime = expectedHHMM;
     } else {
       dep.expectedTime = "";
     }
 
     dep.lineNumber = sanitizeDutchAscii(pass["LinePublicNumber"] | "");
-
-    const char *tripStatus = pass["TripStopStatus"] | "";
-    dep.isDriving = (strcasecmp(tripStatus, "DRIVING") == 0 || strcasecmp(tripStatus, "ARRIVED") == 0);
 
     // Improve destination using LineName ("A - B"), cross-checked against DestinationName50
     String dest = pass["DestinationName50"] | "";
@@ -3092,8 +3098,9 @@ int fetchNlBusDepartures() {
     departures.push_back(dep);
   }
 
-  // Sort chronologically by TargetDepartureTime
+  // Sort chronologically by ExpectedDepartureTime (fallback to TargetDepartureTime)
   std::sort(departures.begin(), departures.end(), [](const NlBusDeparture &a, const NlBusDeparture &b) {
+    if (a.sortIso != b.sortIso) return a.sortIso < b.sortIso;
     return a.targetIso < b.targetIso;
   });
 
@@ -3108,18 +3115,19 @@ int fetchNlBusDepartures() {
     strlcpy(xfrBusTubeStation.service[i].destinationName, departures[i].destination.c_str(), sizeof(xfrBusTubeStation.service[i].destinationName));
     strlcpy(xfrBusTubeStation.service[i].scheduled, departures[i].targetTime.c_str(), sizeof(xfrBusTubeStation.service[i].scheduled));
     strlcpy(xfrBusTubeStation.service[i].expected, departures[i].expectedTime.c_str(), sizeof(xfrBusTubeStation.service[i].expected));
-    xfrBusTubeStation.service[i].timeToStation = departures[i].isDriving ? 1 : 0;
+    xfrBusTubeStation.service[i].timeToStation = departures[i].isCancelled ? -1 : (departures[i].isDriving ? 1 : 0);
   }
 
   if (xfrBusTubeStation.numServices != station.numServices ||
       (nlBusStopName[0] != '\0' && strcmp(nlBusStopName, locationName) != 0)) {
     nlBusBoardChanged = true;
   } else if (xfrBusTubeStation.numServices > 0) {
+    int prevState = station.service[0].isCancelled ? -1 : (station.service[0].atPlatform ? 1 : 0);
     if (strcmp(xfrBusTubeStation.service[0].destinationName, station.service[0].destination) != 0 ||
         strcmp(xfrBusTubeStation.service[0].lineName, station.service[0].via) != 0 ||
         strcmp(xfrBusTubeStation.service[0].scheduled, station.service[0].sTime) != 0 ||
         strcmp(xfrBusTubeStation.service[0].expected, station.service[0].etd) != 0 ||
-        (xfrBusTubeStation.service[0].timeToStation != (station.service[0].atPlatform ? 1 : 0))) {
+        (xfrBusTubeStation.service[0].timeToStation != prevState)) {
       nlBusBoardChanged = true;
     }
   }
@@ -3142,7 +3150,8 @@ void loadNlBusDepartures(rdStation *dstStation) {
     strlcpy(dstStation->service[i].via, xfrBusTubeStation.service[i].lineName, sizeof(dstStation->service[i].via));
     strlcpy(dstStation->service[i].sTime, xfrBusTubeStation.service[i].scheduled, sizeof(dstStation->service[i].sTime));
     strlcpy(dstStation->service[i].etd, xfrBusTubeStation.service[i].expected, sizeof(dstStation->service[i].etd));
-    dstStation->service[i].atPlatform = (xfrBusTubeStation.service[i].timeToStation != 0);
+    dstStation->service[i].isCancelled = (xfrBusTubeStation.service[i].timeToStation < 0);
+    dstStation->service[i].atPlatform = (xfrBusTubeStation.service[i].timeToStation > 0);
   }
 }
 
@@ -3330,14 +3339,17 @@ void drawBusService(int serviceId, int y, int destPos) {
 
     u8g2.drawStr(0,y-1,station.service[serviceId].via);
     int etdWidth = 25;
-    if (isDigit(station.service[serviceId].etd[0])) {
+    if (boardMode == MODE_NL_BUS && station.service[serviceId].isCancelled) {
+      strcpy(etd, "Rijdt niet");
+      etdWidth = getStringWidth(etd) + (etd[strlen(etd)-1]=='1'?1:0);
+    } else if (isDigit(station.service[serviceId].etd[0])) {
       sprintf(etd,(boardMode == MODE_NL_BUS) ? "Verw. %s" : "Exp %s",station.service[serviceId].etd);
       etdWidth = getStringWidth(etd) + (etd[strlen(etd)-1]=='1'?1:0);
     } else strcpy(etd,station.service[serviceId].sTime);
     u8g2.drawStr(SCREEN_WIDTH - etdWidth,y-1,etd);
 
     int rightUsed = etdWidth;
-    if (boardMode == MODE_NL_BUS && station.service[serviceId].atPlatform) {
+    if (boardMode == MODE_NL_BUS && !station.service[serviceId].isCancelled && station.service[serviceId].atPlatform) {
       drawLiveBusIcon(SCREEN_WIDTH - etdWidth - 10, y + 1);
       rightUsed += 10;
     }

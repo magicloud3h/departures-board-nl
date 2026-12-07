@@ -93,11 +93,11 @@ Dit document vat alle architectuurdetails, ontwerpbeslissingen en doorgevoerde w
 - Verversingsinterval: `NLBUSDATAUPDATEINTERVAL` (45s).
 - Strikte wildcard-filter op `*[Stop][TimingPointName]` en `*[Passes][*]` (`LinePublicNumber`, `DestinationName50`, `LineName`, `LineDirection`, `TargetDepartureTime`, `ExpectedDepartureTime`, `JourneyStopType`, `TripStopStatus`).
 - **Parsing & sortering:**
-  - Negeert ritten met `JourneyStopType == "LAST"`.
+  - Negeert ritten met `JourneyStopType == "LAST"` of `TripStopStatus == "PASSED"`.
   - **Bestemming:** Gebruikt `LineName` (gesplitst op `" - "`) met slimme cross-check tegen `DestinationName50` (als één van beide eindpunten al in `DestinationName50` voorkomt, wint dat eindpunt altijd). Zo niet (bijv. generieke `DestinationName50 = "Station"`), dan geldt `LineDirection == 1` → deel vóór `" - "` en `LineDirection == 2` → deel ná `" - "`.
-  - **Tijden:** `sTime` = `TargetDepartureTime.substring(11, 16)`. `etd` wordt alleen gevuld met `ExpectedDepartureTime.substring(11, 16)` als deze afwijkt van `sTime` (toont dan `Verw. HH:MM`, anders gewoon `HH:MM`).
-  - **Live-status (`TripStopStatus`):** `"DRIVING"` of `"ARRIVED"` wordt opgeslagen in `service[i].atPlatform` (via `xfrBusTubeStation.service[i].timeToStation`).
-  - Chronologisch gesorteerd op volledige ISO `TargetDepartureTime` via `std::vector` + `std::sort`, maximaal 5 vertrekken getoond.
+  - **Tijden:** `sTime` = `TargetDepartureTime.substring(11, 16)`. `etd` wordt alleen gevuld met `ExpectedDepartureTime.substring(11, 16)` als deze afwijkt van `sTime` en de rit niet vervallen is (toont dan `Verw. HH:MM`, anders gewoon `HH:MM`).
+  - **Live- & uitvalstatus (`TripStopStatus`):** `"CANCEL"` zet `service[i].isCancelled` (toont `Rijdt niet` zonder live-icoon); `"DRIVING"` of `"ARRIVED"` zet `service[i].atPlatform` (via `xfrBusTubeStation.service[i].timeToStation`: `-1` = geannuleerd, `1` = rijdend/aangekomen, `0` = gepland).
+  - Chronologisch gesorteerd op volledige ISO `ExpectedDepartureTime` (fallback `TargetDepartureTime`) via `std::vector` + `std::sort`, maximaal 5 vertrekken getoond.
 
 ### Displayregels voor Mode 4
 - **Kopregel:** Haltenaam uit `Stop.TimingPointName` (fallback `Halte <TPC>`).
